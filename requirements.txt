@@ -1,0 +1,1 @@
+loggy @ git+https://github.com/dlg1206/loggy.git
