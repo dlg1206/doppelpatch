@@ -5,8 +5,6 @@ Description:
 
 @author Derek Garcia
 """
-import os
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from queue import Queue
 from subprocess import TimeoutExpired
@@ -15,8 +13,6 @@ import loggy
 
 from anchore.grype import Grype, GrypeScanFailure
 from workers.models import SbomData, NpmPackage, GrypeData
-
-DEFAULT_THREADS = 8
 
 
 class GrypeWorker:
@@ -63,28 +59,20 @@ class GrypeWorker:
         """
         Start scanning Syft SBOMs as enter the queue
         """
-        futures = []
-        max_workers = os.cpu_count() or DEFAULT_THREADS
-        loggy.debug_info(f"Starting Grype worker using {max_workers} threads")
-        with ThreadPoolExecutor(max_workers=max_workers) as exe:
-            # poll the queue until hit none
-            while True:
-                data = self._grype_queue.get()
-                try:
-                    # no more data
-                    if data is None:
-                        break
-                    # submit job
-                    futures.append(exe.submit(self._scan_sbom_task, data))
-                finally:
-                    # always mark task as done
-                    self._grype_queue.task_done()
+        loggy.debug_info(f"Starting Grype worker")
+        # poll the queue until hit none
+        while True:
+            data = self._grype_queue.get()
+            try:
+                # no more data
+                if data is None:
+                    break
+                # submit job
+                self._scan_sbom_task(data)
+            finally:
+                # always mark task as done
+                self._grype_queue.task_done()
 
-            # wait for tasks to finish
-            loggy.warn("No new items to scan with with grype, flushing task queue")
-            for f in as_completed(futures):
-                f.result()
-
-            # poison queue
-            loggy.warn(f"All items to scanned with with grype, poisoning database queue")
-            self._nvd_queue.put(None)
+        # poison queue
+        loggy.warn(f"All items to scanned with with grype, poisoning database queue")
+        self._nvd_queue.put(None)
