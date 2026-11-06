@@ -1,25 +1,30 @@
+PRAGMA foreign_keys = ON;
+
 CREATE TABLE IF NOT EXISTS commits
 (
-    sha       TEXT PRIMARY KEY,
-    commit_ts TEXT NOT NULL -- ISO 8601 UTC
-);
+    sha          TEXT PRIMARY KEY,
+    committed_at TEXT NOT NULL -- ISO 8601 UTC
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS snapshots
 (
-    id         TEXT PRIMARY KEY,
-    baseline   BOOLEAN NOT NULL,
-    commit_sha TEXT    NOT NULL REFERENCES commits (sha),
-    sbom       TEXT    NOT NULL -- zlib compressed encoded with base64
-);
+    id          TEXT PRIMARY KEY,
+    commit_sha  TEXT    NOT NULL REFERENCES commits (sha),
+    is_baseline INTEGER NOT NULL CHECK (is_baseline IN (0, 1)),
+    sbom_zlib   BLOB    NOT NULL -- zlib-compressed SBOM (raw bytes)
+) STRICT;
 
-CREATE TABLE IF NOT EXISTS repo_state
+CREATE INDEX IF NOT EXISTS idx_snapshots_commit_sha ON snapshots (commit_sha);
+
+-- one row per (interval, snapshot); duplicates of the same snapshot are allowed across intervals
+CREATE TABLE IF NOT EXISTS repo_states
 (
-    id                 INTEGER PRIMARY KEY,
-    interval_ts        TEXT NOT NULL, -- ISO 8601 UTC
+    interval_at        TEXT NOT NULL, -- ISO 8601 UTC
     latest_snapshot_id TEXT NOT NULL REFERENCES snapshots (id),
-    -- can have duplicate snapshots
-    UNIQUE (interval_ts, latest_snapshot_id)
-);
+    PRIMARY KEY (interval_at, latest_snapshot_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_repo_states_snapshot_id ON repo_states (latest_snapshot_id);
 
 
 -- DEPENDENCIES
@@ -30,40 +35,45 @@ CREATE TABLE IF NOT EXISTS packages
     name    TEXT NOT NULL,
     version TEXT NOT NULL,
     UNIQUE (name, version)
-);
+) STRICT;
 
--- direct relationships, snapshot agnostic
-CREATE TABLE IF NOT EXISTS dependencies
+-- direct parent -> child relationships, snapshot-agnostic
+CREATE TABLE IF NOT EXISTS package_edges
 (
     id        INTEGER PRIMARY KEY,
     parent_id INTEGER NOT NULL REFERENCES packages (id),
     child_id  INTEGER NOT NULL REFERENCES packages (id),
     UNIQUE (parent_id, child_id)
-);
+) STRICT;
 
--- dependency appearances in each snapshot, can be used to build transitive dependencies
-CREATE TABLE IF NOT EXISTS snapshot_dependencies
+CREATE INDEX IF NOT EXISTS idx_package_edges_child_id ON package_edges (child_id);
+
+-- which edges appear in which snapshot; used to build transitive dependencies
+CREATE TABLE IF NOT EXISTS snapshot_edges
 (
-    id          INTEGER PRIMARY KEY,
     snapshot_id TEXT    NOT NULL REFERENCES snapshots (id),
-    edge_id     INTEGER NOT NULL REFERENCES dependencies (id),
-    distance    INTEGER NOT NULL, -- distance from root
-    UNIQUE (snapshot_id, edge_id)
-);
+    edge_id     INTEGER NOT NULL REFERENCES package_edges (id),
+    distance    INTEGER NOT NULL CHECK (distance >= 0), -- hops from root
+    PRIMARY KEY (snapshot_id, edge_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_snapshot_edges_edge_id ON snapshot_edges (edge_id);
+
 
 -- VULNERABILITIES
 
 CREATE TABLE IF NOT EXISTS cves
 (
-    id           TEXT PRIMARY KEY,
-    published_at TEXT NOT NULL, -- ISO 8601 UTC
-    cvss_v3_1    TEXT
-);
+    id              TEXT PRIMARY KEY, -- e.g. CVE-2024-12345
+    published_at    TEXT NOT NULL,    -- ISO 8601 UTC
+    cvss_v3_1_score REAL CHECK (cvss_v3_1_score BETWEEN 0 AND 10)
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS package_cves
 (
-    id         INTEGER PRIMARY KEY,
-    cve        TEXT    NOT NULL REFERENCES cves (id),
+    cve_id     TEXT    NOT NULL REFERENCES cves (id),
     package_id INTEGER NOT NULL REFERENCES packages (id),
-    UNIQUE (cve, package_id)
-);
+    PRIMARY KEY (cve_id, package_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_package_cves_package_id ON package_cves (package_id);

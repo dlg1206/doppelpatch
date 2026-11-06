@@ -56,7 +56,7 @@ class NvdWorker:
         if delay > 0:
             time.sleep(delay)
 
-    def _fetch_cve(self, cve: str) -> tuple[datetime, str | None]:
+    def _fetch_cve(self, cve: str) -> tuple[datetime, float | None]:
         """
         Fetch CVE from NVD
 
@@ -81,7 +81,7 @@ class NvdWorker:
         published_at = datetime.fromisoformat(cve['published']).replace(tzinfo=timezone.utc)
         cvss_v3_1 = cve['metrics'].get('cvssMetricV31', [])
         # return cvss v3.1 if available
-        return published_at, cvss_v3_1[0]['cvssData']['baseScore'] if cvss_v3_1 else None
+        return published_at, float(cvss_v3_1[0]['cvssData']['baseScore']) if cvss_v3_1 else None
 
     def _handle_grype_data(self, grype_data: GrypeData) -> None:
         """

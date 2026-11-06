@@ -5,7 +5,6 @@ Description: Database for snapshot details
 
 @author Derek Garcia
 """
-import base64
 import json
 import zlib
 from datetime import datetime
@@ -24,10 +23,10 @@ class Table(BaseTable):
     COMMITS = "commits"
     SNAPSHOTS = "snapshots"
     SBOMS = "sboms"
-    REPO_STATE = "repo_state"
+    REPO_STATES = "repo_states"
     PACKAGES = "packages"
-    DEPENDENCIES = "dependencies"
-    SNAPSHOT_DEPENDENCIES = "snapshot_dependencies"
+    PACKAGE_EDGES = "package_edges"
+    SNAPSHOT_EDGES = "snapshot_edges"
     CVES = "cves"
     PACKAGE_CVES = "package_cves"
 
@@ -58,14 +57,14 @@ class SnapshotDatabase(SQLiteDatabase):
         # insert commit
         self.insert(Table.COMMITS, {
             'sha': snapshot.commit_sha,
-            'commit_ts': snapshot.commit_ts.isoformat()
+            'committed_at': snapshot.commit_ts.isoformat()
         }, or_ignore=True)
         # insert snapshot
         self.insert(Table.SNAPSHOTS, {
             'id': snapshot.id,
-            'baseline': snapshot.is_baseline,
             'commit_sha': snapshot.commit_sha,
-            'sbom': _dict_to_compressed_str(sbom)
+            'is_baseline': snapshot.is_baseline,
+            'sbom_zlib': _dict_to_compressed_bytes(sbom)
         })
         # log repo state
         self.log_repo_state(ts, snapshot.id)
@@ -77,8 +76,8 @@ class SnapshotDatabase(SQLiteDatabase):
         :param ts: Timestamp of the repo
         :param snapshot_id: ID of latest snapshot
         """
-        self.insert(Table.REPO_STATE, {
-            'interval_ts': ts.isoformat(),
+        self.insert(Table.REPO_STATES, {
+            'interval_at': ts.isoformat(),
             'latest_snapshot_id': snapshot_id,
         })
 
@@ -96,6 +95,7 @@ class SnapshotDatabase(SQLiteDatabase):
 
             :param pkg: npm Package
             :return: Package ID
+            :raises RuntimeError: If failed to guarantee package ID
             """
             # insert if dne
             params = {'name': pkg.name, 'version': pkg.version}
@@ -111,13 +111,14 @@ class SnapshotDatabase(SQLiteDatabase):
             Util internal method to guarantee a dependency ID
 
             :return: Dependency ID
+            :raises RuntimeError: If failed to guarantee package ID
             """
             # insert if dne
             params = {
                 'parent_id': insert_one_package(dependency.parent),
                 'child_id': insert_one_package(dependency.child)
             }
-            self.insert(Table.DEPENDENCIES, params, or_ignore=True)
+            self.insert(Table.PACKAGE_EDGES, params, or_ignore=True)
             dep_id = self.get_dependency_id(**params)
             if dep_id is None:
                 # shouldn't reach here
@@ -125,13 +126,13 @@ class SnapshotDatabase(SQLiteDatabase):
             return dep_id
 
         # insert the dependency and snapshot
-        self.insert(Table.SNAPSHOT_DEPENDENCIES, {
+        self.insert(Table.SNAPSHOT_EDGES, {
             'snapshot_id': snapshot_id,
             'edge_id': insert_one_dependency(),
             'distance': dependency.distance
         })
 
-    def insert_cve(self, cve_id: str, published_at: datetime, cvss_v3_1: str | None):
+    def insert_cve(self, cve_id: str, published_at: datetime, cvss_v3_1: float | None):
         """
         Insert a new CVE
 
@@ -142,7 +143,7 @@ class SnapshotDatabase(SQLiteDatabase):
         self.insert(Table.CVES, {
             'id': cve_id,
             'published_at': published_at.isoformat(),
-            'cvss_v3_1': cvss_v3_1
+            'cvss_v3_1_score': cvss_v3_1
         }, or_ignore=True)
 
     def get_package_id(self, pkg: NpmPackage) -> int | None:
@@ -163,7 +164,7 @@ class SnapshotDatabase(SQLiteDatabase):
         :param child_id: ID of child package
         :return: ID of dependency iff exists, None if DNE
         """
-        row = self.select(Table.DEPENDENCIES, ['id'],
+        row = self.select(Table.PACKAGE_EDGES, ['id'],
                           where_equals={'parent_id': parent_id, 'child_id': child_id})
         return row[0][0] if row else None
 
@@ -176,18 +177,18 @@ class SnapshotDatabase(SQLiteDatabase):
         """
         pkg_id = self.get_package_id(package)
         self.insert(Table.PACKAGE_CVES, {
-            'cve': cve_id,
+            'cve_id': cve_id,
             'package_id': pkg_id
         }, or_ignore=True)
 
 
-def _dict_to_compressed_str(data: dict[str, Any]) -> str:
+def _dict_to_compressed_bytes(data: dict[str, Any]) -> bytes:
     """
-    Util method to compress SBOM data
+    Util method to compress SBOM data into a BLOB
 
     :param data: SBOM data
-    :return: Compressed string
+    :return: zlib-compressed, minified JSON bytes
     """
     raw = json.dumps(data, separators=(",", ":")).encode("utf-8")  # minified
-    return base64.b64encode(zlib.compress(raw, level=9)).decode("ascii")
-    # undo: json.loads(zlib.decompress(base64.b64decode(s)).decode("utf-8"))
+    return zlib.compress(raw, level=9)
+    # undo: json.loads(zlib.decompress(blob))
