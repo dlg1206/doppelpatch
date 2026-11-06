@@ -9,10 +9,11 @@ import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from queue import Queue
+from subprocess import TimeoutExpired
 
 import loggy
 
-from anchore.grype import Grype
+from anchore.grype import Grype, GrypeScanFailure
 from workers.models import SbomData, NpmPackage, GrypeData
 
 DEFAULT_THREADS = 8
@@ -48,6 +49,8 @@ class GrypeWorker:
                 vuln = match.get('vulnerability')
                 pkg = match.get('artifact')
                 self._nvd_queue.put(GrypeData(vuln['id'], NpmPackage(pkg['name'], pkg['version'])))
+        except GrypeScanFailure | TimeoutExpired as e:
+            loggy.error(e)
         finally:
             # always rm file
             Path(sbom_data.file).unlink(missing_ok=True)

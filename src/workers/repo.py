@@ -13,14 +13,14 @@ from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 from queue import Queue
-from subprocess import DEVNULL, CalledProcessError
+from subprocess import DEVNULL, CalledProcessError, TimeoutExpired
 from tempfile import TemporaryDirectory, NamedTemporaryFile
 from typing import Any
 
 import loggy
 from loggy import Timer
 
-from anchore.syft import Syft
+from anchore.syft import Syft, SyftScanFailure
 from db.snapshot_database import SnapshotDatabase
 from workers.models import NpmPackage, Dependency, SnapshotData, SbomData
 
@@ -167,6 +167,8 @@ class RepoWorker:
         :param commit_sha: Snapshot commit sha
         :param commit_ts: Snapshot commit timestamp
         :return: Captured snapshot data
+        :raises SyftScanFailure: If syft fails to scan
+        :raises TimeoutExpired: If the syft scan exceeds max timeout
         """
         # init ids
         sbom_id = _create_short_id()
@@ -216,16 +218,21 @@ class RepoWorker:
             # else create new baseline
             else:
                 loggy.info("Creating new baseline snapshot", sha=sha, interval=cur_cutoff)
-                snapshot = self._create_and_save_snapshot(cur_cutoff, True, sha, ts)
-                baseline_by_sha[sha] = snapshot
-                loggy.info(f"Added new baseline snapshot", snapshot_id=snapshot.id, sha=sha, interval=cur_cutoff)
+                try:
+                    snapshot = self._create_and_save_snapshot(cur_cutoff, True, sha, ts)
+                    baseline_by_sha[sha] = snapshot
+                    loggy.info(f"Added new baseline snapshot", snapshot_id=snapshot.id, sha=sha, interval=cur_cutoff)
+                except SyftScanFailure | TimeoutExpired as e:
+                    loggy.error(e, sha=sha, interval=cur_cutoff)
 
             # projected: same commit, deps updated as of the cutoff
             loggy.info("Creating new projected snapshot", sha=sha, interval=cur_cutoff)
             self._npm_update(cur_cutoff)
-            snapshot = self._create_and_save_snapshot(cur_cutoff, False, sha, ts)
-            loggy.info("Added new projected snapshot", snapshot_id=snapshot.id, sha=sha, interval=cur_cutoff)
-
+            try:
+                snapshot = self._create_and_save_snapshot(cur_cutoff, False, sha, ts)
+                loggy.info("Added new projected snapshot", snapshot_id=snapshot.id, sha=sha, interval=cur_cutoff)
+            except SyftScanFailure | TimeoutExpired as e:
+                loggy.error(e, sha=sha, interval=cur_cutoff)
             # increment to next interval
             cur_cutoff += timedelta(days=interval)
             loggy.info(f"Processed repo at {cur_cutoff.isoformat()} in {timer.format_time()}s", sha=sha)
