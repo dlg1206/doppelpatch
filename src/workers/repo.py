@@ -7,7 +7,6 @@ Description: Worker for checking out versions of a repo
 """
 import base64
 import json
-import shutil
 import subprocess
 import uuid
 from collections import deque
@@ -15,35 +14,45 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from queue import Queue
 from subprocess import DEVNULL, CalledProcessError
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, NamedTemporaryFile
 from typing import Any
 
 import loggy
 from loggy import Timer
 
 from anchore.syft import Syft
-from workers.models import NpmPackage, Dependency, SnapshotData, SbomData, DependencyData
+from db.snapshot_database import SnapshotDatabase
+from workers.models import NpmPackage, Dependency, SnapshotData, SbomData
 
 
 class RepoWorker:
+    """Worker for creating snapshots of a repo"""
 
-    def __init__(self, syft: Syft,
+    def __init__(self,
+                 syft: Syft,
+                 database: SnapshotDatabase,
                  repo_url: str,
+                 branch: str,
                  cwd: str | TemporaryDirectory,
-                 db_queue: Queue[tuple[datetime, SnapshotData]],
-                 grype_sbom_queue: Queue[SbomData],
-                 grype_dep_queue: Queue[DependencyData],
-                 branch: str = "main"):
+                 grype_queue: Queue[SbomData | None]):
+        """
+        Create new repo worker
+
+        :param syft: Syft client
+        :param database: Snapshot database
+        :param repo_url: URL of repo to snapshot
+        :param branch: Branch of the repo to get commits from
+        :param cwd: Current working directory
+        :param grype_queue: Queue to process with grype
+        """
 
         self._syft = syft
+        self._db = database
         self._cwd = cwd if isinstance(cwd, str) else cwd.name
         self._branch = branch
-        self._node_modules = Path(f"{self._cwd}/node_modules")
 
         # data queues
-        self._db_queue = db_queue
-        self._grype_sbom_queue = grype_sbom_queue
-        self._grype_dep_queue = grype_dep_queue
+        self._grype_queue = grype_queue
 
         # check for git
         try:
@@ -85,7 +94,7 @@ class RepoWorker:
         :raises CalledProcessError: If shell command fails
         """
         params: dict[str, Any] = (
-            {'stdout': DEVNULL, 'stderr': DEVNULL}
+            {'stdout': DEVNULL, 'stderr': subprocess.PIPE}
             if quiet else
             {'capture_output': True, 'text': True}
         )
@@ -120,18 +129,6 @@ class RepoWorker:
             raise RuntimeError(f"Failed to get commit timestamp of {sha}")
         return sha, datetime.fromtimestamp(int(ts))
 
-    def _npm_ci(self, clear_modules: bool = True) -> None:
-        """
-        Install dependencies with npm ci
-        :
-        :param clear_modules: Remove the old node_modules folder iff exist (Default: True)
-        """
-        timer = Timer()
-        if clear_modules and self._node_modules.exists():
-            shutil.rmtree(self._node_modules)
-        self._exec(['npm', 'ci', '--ignore-scripts', '--omit=dev'])
-        loggy.debug_info(f"Installed dependencies in {timer.format_time()}s")
-
     def _npm_update(self, cutoff: datetime) -> None:
         """
         Update the package-lock.json file to the latest packages as of a cutoff date
@@ -152,29 +149,41 @@ class RepoWorker:
         :return: JSON dependency tree
         :raises RuntimeError: If fail to generate tree
         """
-        output = self._exec(['npm', 'ls', '--all', '--omit=dev', '--json'], quiet=False)
+        output = self._exec(['npm', 'ls', '--all', '--omit=dev', '--json', '--package-lock-only'], quiet=False)
         if output is None:
             raise RuntimeError("Failed to load dependency tree")
         return json.loads(output)
 
-    def _snapshot(self) -> tuple[str, str]:
+    def _create_and_save_snapshot(self,
+                                  interval_ts: datetime,
+                                  is_baseline: bool,
+                                  commit_sha: str,
+                                  commit_ts: datetime) -> SnapshotData:
         """
         Install the packages in the current state of the repo and capture dependency details
 
-        :returns snapshot_id, sbom_id
+        :param interval_ts: Timestamp of the repo
+        :param is_baseline: If is baseline snapshot
+        :param commit_sha: Snapshot commit sha
+        :param commit_ts: Snapshot commit timestamp
+        :return: Captured snapshot data
         """
         # init ids
         sbom_id = _create_short_id()
         snapshot_id = _create_short_id()
-        # generate sbom
-        self._npm_ci()
-        sbom = self._syft.scan(self._cwd)
-        self._grype_sbom_queue.put(SbomData(sbom_id, sbom))
-        # add transient dependencies to scan
+        sbom_data = self._syft.scan(self._cwd)
+        with NamedTemporaryFile("w", prefix=sbom_id[:7], suffix=".json", delete=False) as f:
+            json.dump(sbom_data, f)
+        # send to grype to scan
+        self._grype_queue.put(SbomData(sbom_id, Path(f.name)))
+        # save the snapshot
+        snapshot = SnapshotData(snapshot_id, is_baseline, commit_sha, commit_ts, sbom_id)
+        self._db.insert_snapshot(interval_ts, snapshot, sbom_data)
+        # save the packages / dependency in the db
         for dep in _parse_dependency_tree(self._npm_ls()):
-            self._grype_dep_queue.put(DependencyData(snapshot_id, dep))
-        # return ids
-        return snapshot_id, sbom_id
+            self._db.insert_dependency(snapshot_id, dep)
+        # return snapshot
+        return snapshot
 
     def start(self, start: datetime, end: datetime, interval: int) -> None:
         """
@@ -186,7 +195,7 @@ class RepoWorker:
         """
         cur_cutoff = start
         interval_delta = timedelta(days=interval)
-        baseline_by_sha: dict[str, SnapshotData] = {}  # todo make set?
+        baseline_by_sha: dict[str, SnapshotData] = {}
         while cur_cutoff <= end:
             timer = Timer()
             loggy.info(f"Processing repo at {cur_cutoff.isoformat()}")
@@ -199,29 +208,30 @@ class RepoWorker:
 
             # baseline: the lock file as committed
             if sha in baseline_by_sha:
-                loggy.warn("No changes since last baseline, using cached snapshot")
-                self._db_queue.put((cur_cutoff, baseline_by_sha[sha]))
-            # else log new baseline
+                loggy.warn("No changes since last baseline, using cached snapshot",
+                           snapshot_id=baseline_by_sha[sha].id,
+                           sha=sha,
+                           interval=cur_cutoff)
+                self._db.log_repo_state(cur_cutoff, baseline_by_sha[sha].id)
+            # else create new baseline
             else:
                 loggy.info("Creating new baseline snapshot", sha=sha, interval=cur_cutoff)
-                snapshot_id, sbom_id = self._snapshot()
-                snapshot = SnapshotData(snapshot_id, True, sha, ts, sbom_id)
+                snapshot = self._create_and_save_snapshot(cur_cutoff, True, sha, ts)
                 baseline_by_sha[sha] = snapshot
-                self._db_queue.put((cur_cutoff, snapshot))
-                loggy.info(f"Added new baseline snapshot", sha=sha, interval=cur_cutoff)
-                # db queue add (state_id, sha, 'baseline', cur_cutoff)
+                loggy.info(f"Added new baseline snapshot", snapshot_id=snapshot.id, sha=sha, interval=cur_cutoff)
 
             # projected: same commit, deps updated as of the cutoff
             loggy.info("Creating new projected snapshot", sha=sha, interval=cur_cutoff)
-            self._exec(['git', 'reset', '--hard', 'HEAD'])
             self._npm_update(cur_cutoff)
-            snapshot_id, sbom_id = self._snapshot()
-            self._db_queue.put((cur_cutoff, SnapshotData(snapshot_id, False, sha, ts, sbom_id)))
-            loggy.info(f"Added new projected snapshot", sha=sha, interval=cur_cutoff)
+            snapshot = self._create_and_save_snapshot(cur_cutoff, False, sha, ts)
+            loggy.info("Added new projected snapshot", snapshot_id=snapshot.id, sha=sha, interval=cur_cutoff)
 
             # increment to next interval
             cur_cutoff += interval_delta
             loggy.info(f"Processed repo at {cur_cutoff.isoformat()} in {timer.format_time()}s", sha=sha)
+
+        loggy.warn("Completed all snapshots, poisoning queues")
+        self._grype_queue.put(None)
 
 
 def _parse_dependency_tree(tree: dict[str, Any]) -> list[Dependency]:

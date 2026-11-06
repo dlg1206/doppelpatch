@@ -7,7 +7,7 @@ Description: Util models for data pipelines
 """
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,10 @@ class Dependency:
     parent: NpmPackage
     child: NpmPackage
 
+    def __str__(self) -> str:
+        # child depends on parent
+        return f"{self.child} -> {self.parent}"
+
 
 #
 # DB items
@@ -41,7 +45,7 @@ class Dependency:
 @dataclass(frozen=True)
 class SnapshotData:
     """Snapshot"""
-    snapshot_id: str
+    id: str
     is_baseline: bool
     commit_sha: str
     commit_ts: datetime
@@ -52,11 +56,4 @@ class SnapshotData:
 class SbomData:
     """SBOM data"""
     id: str  # short id of sbom
-    sbom: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class DependencyData:
-    """Dependency data"""
-    snapshot_id: str
-    dependency: Dependency
+    sbom: Path
