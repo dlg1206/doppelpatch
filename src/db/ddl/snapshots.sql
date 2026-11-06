@@ -56,8 +56,8 @@ CREATE TABLE IF NOT EXISTS snapshot_dependencies
 CREATE TABLE IF NOT EXISTS cves
 (
     id           TEXT PRIMARY KEY,
-    cvss_v4      TEXT,
-    published_at TEXT NOT NULL -- ISO 8601 UTC
+    published_at TEXT NOT NULL, -- ISO 8601 UTC
+    cvss_v3_1    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS package_cves

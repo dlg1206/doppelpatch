@@ -56,4 +56,11 @@ class SnapshotData:
 class SbomData:
     """SBOM data"""
     id: str  # short id of sbom
-    sbom: Path
+    file: Path
+
+
+@dataclass(frozen=True)
+class GrypeData:
+    """Grype data"""
+    cve: str
+    package: NpmPackage
