@@ -7,13 +7,13 @@ CREATE TABLE IF NOT EXISTS commits
 CREATE TABLE IF NOT EXISTS sboms
 (
     id   TEXT PRIMARY KEY,
-    sbom TEXT NOT NULL
+    sbom TEXT NOT NULL -- zlib compressed encoded with base64
 );
 
 
 CREATE TABLE IF NOT EXISTS snapshots
 (
-    id         TEXT PRIMARY KEY, -- short id
+    id         TEXT PRIMARY KEY,
     baseline   BOOLEAN NOT NULL,
     commit_sha TEXT    NOT NULL REFERENCES commits (sha),
     sbom_id    TEXT    NOT NULL REFERENCES sboms (id)
@@ -21,8 +21,8 @@ CREATE TABLE IF NOT EXISTS snapshots
 
 CREATE TABLE IF NOT EXISTS repo_state
 (
-    id                 INTEGER PRIMARY KEY,  -- short id
-    interval_ts        TEXT NOT NULL UNIQUE, -- ISO 8601 UTC
+    id                 INTEGER PRIMARY KEY,
+    interval_ts        TEXT NOT NULL, -- ISO 8601 UTC
     latest_snapshot_id TEXT NOT NULL REFERENCES snapshots (id),
     -- can have duplicate snapshots
     UNIQUE (interval_ts, latest_snapshot_id)

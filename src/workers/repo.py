@@ -15,35 +15,46 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from queue import Queue
 from subprocess import DEVNULL, CalledProcessError
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, NamedTemporaryFile
 from typing import Any
 
 import loggy
 from loggy import Timer
 
 from anchore.syft import Syft
+from db.snapshot_database import SnapshotDatabase
 from workers.models import NpmPackage, Dependency, SnapshotData, SbomData, DependencyData
 
 
 class RepoWorker:
+    """Worker for creating snapshots of a repo"""
 
-    def __init__(self, syft: Syft,
+    def __init__(self,
+                 syft: Syft,
+                 database: SnapshotDatabase,
                  repo_url: str,
+                 branch: str,
                  cwd: str | TemporaryDirectory,
-                 db_queue: Queue[tuple[datetime, SnapshotData]],
-                 grype_sbom_queue: Queue[SbomData],
-                 grype_dep_queue: Queue[DependencyData],
-                 branch: str = "main"):
+                 grype_queue: Queue[SbomData | DependencyData | None]):
+        """
+        Create new repo worker
+
+        :param syft: Syft client
+        :param database: Snapshot database
+        :param repo_url: URL of repo to snapshot
+        :param branch: Branch of the repo to get commits from
+        :param cwd: Current working directory
+        :param grype_queue: Queue to process with grype
+        """
 
         self._syft = syft
+        self._db = database
         self._cwd = cwd if isinstance(cwd, str) else cwd.name
         self._branch = branch
         self._node_modules = Path(f"{self._cwd}/node_modules")
 
         # data queues
-        self._db_queue = db_queue
-        self._grype_sbom_queue = grype_sbom_queue
-        self._grype_dep_queue = grype_dep_queue
+        self._grype_queue = grype_queue
 
         # check for git
         try:
@@ -168,11 +179,14 @@ class RepoWorker:
         snapshot_id = _create_short_id()
         # generate sbom
         self._npm_ci()
-        sbom = self._syft.scan(self._cwd)
-        self._grype_sbom_queue.put(SbomData(sbom_id, sbom))
+        sbom_data = self._syft.scan(self._cwd)
+        self._db.insert_sbom(sbom_id, sbom_data)
+        with NamedTemporaryFile("w", prefix=sbom_id[:7], suffix=".json", delete=False) as f:
+            json.dump(sbom_data, f)
+        self._grype_queue.put(SbomData(sbom_id, Path(f.name)))
         # add transient dependencies to scan
         for dep in _parse_dependency_tree(self._npm_ls()):
-            self._grype_dep_queue.put(DependencyData(snapshot_id, dep))
+            self._grype_queue.put(DependencyData(snapshot_id, dep))
         # return ids
         return snapshot_id, sbom_id
 
@@ -186,7 +200,7 @@ class RepoWorker:
         """
         cur_cutoff = start
         interval_delta = timedelta(days=interval)
-        baseline_by_sha: dict[str, SnapshotData] = {}  # todo make set?
+        baseline_by_sha: dict[str, SnapshotData] = {}
         while cur_cutoff <= end:
             timer = Timer()
             loggy.info(f"Processing repo at {cur_cutoff.isoformat()}")
@@ -200,14 +214,14 @@ class RepoWorker:
             # baseline: the lock file as committed
             if sha in baseline_by_sha:
                 loggy.warn("No changes since last baseline, using cached snapshot")
-                self._db_queue.put((cur_cutoff, baseline_by_sha[sha]))
+                self._db.log_repo_state(cur_cutoff, baseline_by_sha[sha].snapshot_id)
             # else log new baseline
             else:
                 loggy.info("Creating new baseline snapshot", sha=sha, interval=cur_cutoff)
                 snapshot_id, sbom_id = self._snapshot()
                 snapshot = SnapshotData(snapshot_id, True, sha, ts, sbom_id)
                 baseline_by_sha[sha] = snapshot
-                self._db_queue.put((cur_cutoff, snapshot))
+                self._db.insert_snapshot(cur_cutoff, snapshot)
                 loggy.info(f"Added new baseline snapshot", sha=sha, interval=cur_cutoff)
                 # db queue add (state_id, sha, 'baseline', cur_cutoff)
 
@@ -216,12 +230,15 @@ class RepoWorker:
             self._exec(['git', 'reset', '--hard', 'HEAD'])
             self._npm_update(cur_cutoff)
             snapshot_id, sbom_id = self._snapshot()
-            self._db_queue.put((cur_cutoff, SnapshotData(snapshot_id, False, sha, ts, sbom_id)))
-            loggy.info(f"Added new projected snapshot", sha=sha, interval=cur_cutoff)
+            self._db.insert_snapshot(cur_cutoff, SnapshotData(snapshot_id, False, sha, ts, sbom_id))
+            loggy.info("Added new projected snapshot", sha=sha, interval=cur_cutoff)
 
             # increment to next interval
             cur_cutoff += interval_delta
             loggy.info(f"Processed repo at {cur_cutoff.isoformat()} in {timer.format_time()}s", sha=sha)
+
+        loggy.warn("Completed all snapshots, poisoning queues")
+        self._grype_queue.put(None)
 
 
 def _parse_dependency_tree(tree: dict[str, Any]) -> list[Dependency]:

@@ -7,7 +7,7 @@ Description: Util models for data pipelines
 """
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -52,7 +52,7 @@ class SnapshotData:
 class SbomData:
     """SBOM data"""
     id: str  # short id of sbom
-    sbom: dict[str, Any]
+    sbom: Path
 
 
 @dataclass(frozen=True)

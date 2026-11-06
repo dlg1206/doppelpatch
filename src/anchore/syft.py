@@ -13,23 +13,22 @@ import subprocess
 from typing import Any
 
 import loggy
+from loggy import Timer
 
 SYFT_BIN = "syft.exe" if platform.system() == "Windows" else "syft"
 SYFT_TIMEOUT = 60  # 1 minute timeout
 
 
 class SyftScanFailure(RuntimeError):
-    """
-    Failed to scan with syft
-    """
+    """Failed to scan with syft"""
 
     def __init__(self, directory: str, return_code: int, stderr: str | None):
         """
         Create new scan failure
 
         :param directory: Path of scan directory
-        :param return_code: return code of syft operation
-        :param stderr: optional syft stderr output
+        :param return_code: Return code of syft operation
+        :param stderr: Optional syft stderr output
         """
         super().__init__(f"syft scan failed for {directory}")
         self.directory = directory
@@ -63,22 +62,28 @@ class Syft:
         Scan repo to generate an sbom
 
         :param directory: Path to repo to scan
+        :return: Syft SBOM
         :raises SyftScanFailure: If syft fails to scan
         :raises TimeoutExpired: If the syft scan exceeds max timeout
-        :return: Return code of the operation
         """
-        result = subprocess.run([self._bin_path, 'dir:.', '-o', 'syft-json'],
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE,
-                                check=False,
-                                cwd=directory,
-                                text=True,
-                                timeout=SYFT_TIMEOUT)
-        # non-zero, non-one error
-        if result.returncode:
-            raise SyftScanFailure(directory, result.returncode, result.stderr.strip())
-        # load into dict
-        return json.loads(result.stdout.strip())
+        timer = Timer()
+        try:
+            result = subprocess.run([self._bin_path, 'dir:.', '-o', 'syft-json'],
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    check=False,
+                                    cwd=directory,
+                                    text=True,
+                                    timeout=SYFT_TIMEOUT)
+            # non-zero, non-one error
+            if result.returncode:
+                raise SyftScanFailure(directory, result.returncode, result.stderr.strip())
+            # load into dict
+            loggy.info(f"Scanned in {timer.format_time()}s")
+            return json.loads(result.stdout.strip())
+        except SyftScanFailure as e:
+            loggy.debug_error(f"Failed in {timer.format_time()}s", exception=e)
+            raise
 
     def get_version(self) -> str:
         """
