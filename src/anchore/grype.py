@@ -216,21 +216,17 @@ class Grype:
         :raises TimeoutExpired: If the grype scan exceeds max timeout
         """
         timer = Timer()
-        try:
-            result = subprocess.run([self._bin_path, f"sbom:{sbom_file}", '--by-cve', '-o', 'json'],
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE,
-                                    check=False,
-                                    timeout=GRYPE_TIMEOUT)
-            # non-zero error
-            if result.returncode:
-                raise GrypeScanFailure(sbom_file, result.returncode, result.stderr.decode())
-            # load into dict
-            loggy.info(f"Scanned in {timer.format_time()}s")
-            return json.loads(result.stdout.strip())
-        except GrypeScanFailure as e:
-            loggy.debug_error(f"Failed in {timer.format_time()}s", exception=e)
-            raise
+        result = subprocess.run([self._bin_path, f"sbom:{sbom_file}", '--by-cve', '-o', 'json'],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                check=False,
+                                timeout=GRYPE_TIMEOUT)
+        # non-zero error
+        if result.returncode:
+            raise GrypeScanFailure(sbom_file, result.returncode, result.stderr.decode())
+        # load into dict
+        loggy.info(f"Scanned in {timer.format_time()}s")
+        return json.loads(result.stdout.strip())
 
     def get_version(self) -> str:
         """

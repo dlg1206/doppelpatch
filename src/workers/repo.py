@@ -127,6 +127,13 @@ class RepoWorker:
         out = subprocess.run(args, check=check, **{**params, **kwargs})
         return None if out.stdout is None else out.stdout.strip()
 
+    def _missing_manifests(self) -> list[str]:
+        """
+        Check if package.json files are present
+        :return: Missing manifest files
+        """
+        return [f for f in ('package.json', 'package-lock.json') if not Path(f"{self._cwd}/{f}").is_file()]
+
     def _checkout_at_date(self, cutoff: datetime, last_commit: _Commit | None = None) -> _Commit:
         """
         Checkout the repo as it was at the cutoff date
@@ -236,40 +243,43 @@ class RepoWorker:
             # check out repo to interval
             commit = self._checkout_at_date(cur_cutoff, last_commit)
             if not commit:
-                loggy.warn("No commit before cutoff, skipping", cutoff=cur_cutoff)
+                loggy.warn("No commit before cutoff, skipping", cutoff=cur_cutoff.strftime("%Y-%m-%d %H:%M:%S"))
+                cur_cutoff += timedelta(days=interval)
+                continue
+            log_params = {'cutoff': cur_cutoff.strftime("%Y-%m-%d %H:%M:%S"), 'commit': commit.short}
+            # ensure both package.json files are present
+            missing_manifests = self._missing_manifests()
+            if missing_manifests:
+                loggy.error("Missing required manifest files, skipping commit", **log_params, missing=missing_manifests)
                 cur_cutoff += timedelta(days=interval)
                 continue
 
             # baseline: the lock file as committed
             if commit.sha in baseline_by_sha:
                 loggy.warn("No changes since last baseline, using cached snapshot",
-                           snapshot_id=baseline_by_sha[commit.sha].id,
-                           sha=commit.short,
-                           interval=cur_cutoff)
+                           **log_params, snapshot_id=baseline_by_sha[commit.sha].id)
                 self._db.log_repo_state(cur_cutoff, baseline_by_sha[commit.sha].id)
             # else create new baseline
             else:
-                loggy.info("Creating new baseline snapshot", sha=commit.short, interval=cur_cutoff)
+                loggy.info("Creating new baseline snapshot", **log_params)
                 try:
                     snapshot = self._create_and_save_snapshot(cur_cutoff, True, commit)
                     baseline_by_sha[commit.sha] = snapshot
-                    loggy.info(f"Added new baseline snapshot", snapshot_id=snapshot.id, sha=commit.short,
-                               interval=cur_cutoff)
+                    loggy.info(f"Added new baseline snapshot", **log_params, snapshot_id=snapshot.id)
                 except SyftScanFailure | TimeoutExpired as e:
-                    loggy.error(e, sha=commit.short, interval=cur_cutoff)
+                    loggy.error(e, **log_params)
 
             # projected: same commit, deps updated as of the cutoff
-            loggy.info("Creating new projected snapshot", sha=commit.short, interval=cur_cutoff)
+            loggy.info("Creating new projected snapshot", **log_params)
             self._npm_update(cur_cutoff)
             try:
                 snapshot = self._create_and_save_snapshot(cur_cutoff, False, commit)
-                loggy.info("Added new projected snapshot",
-                           snapshot_id=snapshot.id, sha=commit.short, interval=cur_cutoff)
+                loggy.info("Added new projected snapshot", **log_params, snapshot_id=snapshot.id)
             except SyftScanFailure | TimeoutExpired as e:
-                loggy.error(e, sha=commit.short, interval=cur_cutoff)
+                loggy.error(e, **log_params)
             # increment to next interval
             cur_cutoff += timedelta(days=interval)
-            loggy.info(f"Processed repo at {cur_cutoff.isoformat()} in {timer.format_time()}s", sha=commit.short)
+            loggy.info(f"Processed repo {timer.format_time()}s", **log_params)
 
         loggy.warn("Completed all snapshots, poisoning queues")
         self._grype_queue.put(None)
