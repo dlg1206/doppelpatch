@@ -52,7 +52,7 @@ def _execute(repo_url: str, branch: str, start: datetime, end: datetime, ss_db_p
         timer = Timer()
         with ThreadPoolExecutor(max_workers=3) as exe:
             futures = [
-                exe.submit(repo_worker.start, start, end, 90),
+                exe.submit(repo_worker.start, start, end, interval),
                 exe.submit(grype_worker.start),
                 exe.submit(nvd_worker.start)
             ]
@@ -75,7 +75,8 @@ def main() -> None:
     # logging flags
     parser.add_argument("-l", "--log-level",
                         metavar="<log level>",
-                        choices=[Level.INFO.name, Level.DEBUG.name],
+                        type=Level.from_string,
+                        choices=list(Level),
                         help=f"Set log level (Default: {DEFAULT_LOG_LEVEL.name}) {[l.name for l in (Level.INFO, Level.DEBUG)]}",
                         default=DEFAULT_LOG_LEVEL.name)
     parser.add_argument("-s", "--silent",
@@ -122,7 +123,10 @@ def main() -> None:
         loggy.set_log_level(args.log_level)
 
     # parse args
-    start = datetime.strptime(args.start_date, "%m/%d/%Y").replace(tzinfo=timezone.utc)
+    start = (
+        datetime.strptime(args.start_date, "%m/%d/%Y")
+        .replace(hour=23, minute=59, second=59, microsecond=999000, tzinfo=timezone.utc)
+    )
     end = (
         datetime.strptime(args.end_date, "%m/%d/%Y")
         .replace(hour=23, minute=59, second=59, microsecond=999000, tzinfo=timezone.utc)

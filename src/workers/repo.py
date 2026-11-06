@@ -195,7 +195,6 @@ class RepoWorker:
         """
         loggy.debug_info("Starting Repo worker")
         cur_cutoff = start
-        interval_delta = timedelta(days=interval)
         baseline_by_sha: dict[str, SnapshotData] = {}
         while cur_cutoff <= end:
             timer = Timer()
@@ -204,7 +203,7 @@ class RepoWorker:
             sha, ts = self._checkout_at_date(cur_cutoff)
             if not sha:
                 loggy.warn("No commit before cutoff, skipping", cutoff=cur_cutoff)
-                cur_cutoff += interval_delta
+                cur_cutoff += timedelta(days=interval)
                 continue
 
             # baseline: the lock file as committed
@@ -228,7 +227,7 @@ class RepoWorker:
             loggy.info("Added new projected snapshot", snapshot_id=snapshot.id, sha=sha, interval=cur_cutoff)
 
             # increment to next interval
-            cur_cutoff += interval_delta
+            cur_cutoff += timedelta(days=interval)
             loggy.info(f"Processed repo at {cur_cutoff.isoformat()} in {timer.format_time()}s", sha=sha)
 
         loggy.warn("Completed all snapshots, poisoning queues")
