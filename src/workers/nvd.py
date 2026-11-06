@@ -89,8 +89,9 @@ class NvdWorker:
 
         :param grype_data: Vulnerabilty data
         """
+        # fetch details from nvd if needed
         if grype_data.cve in self._cve_cache:
-            loggy.warn("Seen CVE, skipping NVD search", cve=grype_data.cve)
+            loggy.debug_warn("Seen CVE, skipping NVD search", cve=grype_data.cve)
         else:
             self._db.insert_cve(grype_data.cve, *self._fetch_cve(grype_data.cve))
             loggy.info("Added new cve", cve=grype_data.cve)

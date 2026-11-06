@@ -48,7 +48,11 @@ class GrypeWorker:
             for match in grype_results.get('matches', []):
                 vuln = match.get('vulnerability')
                 pkg = match.get('artifact')
-                self._nvd_queue.put(GrypeData(vuln['id'], NpmPackage(pkg['name'], pkg['version'])))
+                # skip non-cves
+                if vuln['id'].startswith("CVE"):
+                    self._nvd_queue.put(GrypeData(vuln['id'], NpmPackage(pkg['name'], pkg['version'])))
+                else:
+                    loggy.warn("Skipping non CVE advisory", advisory_id=vuln['id'])
         except GrypeScanFailure | TimeoutExpired as e:
             loggy.error(e)
         finally:
