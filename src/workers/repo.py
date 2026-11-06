@@ -5,42 +5,59 @@ Description: Worker for checking out versions of a repo
 
 @author Derek Garcia
 """
+import base64
 import json
 import shutil
 import subprocess
+import uuid
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from queue import Queue
 from subprocess import DEVNULL, CalledProcessError
 from tempfile import TemporaryDirectory
 from typing import Any
 
 import loggy
+from loggy import Timer
 
-from workers.models import NpmPackage
+from anchore.syft import Syft
+from workers.models import NpmPackage, Dependency, SnapshotData, SbomData, DependencyData
 
 
 class RepoWorker:
 
-    def __init__(self, repo_url: str, cwd: str | TemporaryDirectory, branch: str = "main"):
+    def __init__(self, syft: Syft,
+                 repo_url: str,
+                 cwd: str | TemporaryDirectory,
+                 db_queue: Queue[tuple[datetime, SnapshotData]],
+                 grype_sbom_queue: Queue[SbomData],
+                 grype_dep_queue: Queue[DependencyData],
+                 branch: str = "main"):
 
+        self._syft = syft
         self._cwd = cwd if isinstance(cwd, str) else cwd.name
         self._branch = branch
         self._node_modules = Path(f"{self._cwd}/node_modules")
+
+        # data queues
+        self._db_queue = db_queue
+        self._grype_sbom_queue = grype_sbom_queue
+        self._grype_dep_queue = grype_dep_queue
 
         # check for git
         try:
             git_version = self._exec(['git', '-v'], use_cwd=False, quiet=False)
             loggy.debug_info(f"Using {git_version}")
         except CalledProcessError as e:
-            loggy.fatal("git is not installed", exception=e)
+            raise EnvironmentError("git is not installed") from e
 
         # check for npm
         try:
             npm_version = self._exec(['npm', '-v'], use_cwd=False, quiet=False)
             loggy.debug_info(f"Using npm version {npm_version}")
         except CalledProcessError as e:
-            loggy.fatal("npm is not installed", exception=e)
+            raise EnvironmentError("npm is not installed") from e
 
         # clone and setup repository
         try:
@@ -48,9 +65,14 @@ class RepoWorker:
             self._exec(['git', 'sparse-checkout', 'set', '--no-cone', '/package.json', '/package-lock.json'],
                        cwd=self._cwd)
         except CalledProcessError as e:
-            loggy.fatal(f"Failed to checkout repo", exception=e, strderr=e.stderr, repo_url=repo_url)
+            raise RuntimeError(f"Failed to checkout repo: {repo_url}") from e
 
-    def _exec(self, args: list[str], check=True, quiet: bool = True, use_cwd: bool = True, **kwargs) -> None | str:
+    def _exec(self,
+              args: list[str],
+              check=True,
+              quiet: bool = True,
+              use_cwd: bool = True,
+              **kwargs) -> None | str:
         """
         Wrapper for shell commands with command params
 
@@ -92,7 +114,7 @@ class RepoWorker:
             raise RuntimeError(f"No commit on {self._branch} before {cutoff.isoformat()}")
         # checkout if found
         loggy.info("Checking out commit", commit=sha)
-        self._exec(["git", "checkout", sha])
+        self._exec(["git", "checkout", "-f", sha])
         ts = self._exec(['git', 'show', '-s', '--format=%ct', 'HEAD'], quiet=False)
         if not ts:
             raise RuntimeError(f"Failed to get commit timestamp of {sha}")
@@ -104,9 +126,11 @@ class RepoWorker:
         :
         :param clear_modules: Remove the old node_modules folder iff exist (Default: True)
         """
+        timer = Timer()
         if clear_modules and self._node_modules.exists():
             shutil.rmtree(self._node_modules)
         self._exec(['npm', 'ci', '--ignore-scripts', '--omit=dev'])
+        loggy.debug_info(f"Installed dependencies in {timer.format_time()}s")
 
     def _npm_update(self, cutoff: datetime) -> None:
         """
@@ -114,12 +138,12 @@ class RepoWorker:
 
         :param cutoff: Datetime of the cutoff
         """
+        timer = Timer()
         # rm old lock file iff exist
-        lock_file = Path(f"{self._cwd}/package-lock.json")
-        if lock_file.exists():
-            shutil.rmtree(lock_file)
+        Path(f"{self._cwd}/package-lock.json").unlink(missing_ok=True)
         # update
         self._exec(['npm', 'install', f'--before={cutoff.strftime('%Y-%m-%dT%H:%M:%SZ')}', '--package-lock-only'])
+        loggy.debug_info(f"Updated lockfile in {timer.format_time()}s")
 
     def _npm_ls(self) -> dict[str, Any]:
         """
@@ -133,11 +157,74 @@ class RepoWorker:
             raise RuntimeError("Failed to load dependency tree")
         return json.loads(output)
 
-    def start(self, start: datetime, end: datetime, interval: int = 30) -> None:
-        pass
+    def _snapshot(self) -> tuple[str, str]:
+        """
+        Install the packages in the current state of the repo and capture dependency details
+
+        :returns snapshot_id, sbom_id
+        """
+        # init ids
+        sbom_id = _create_short_id()
+        snapshot_id = _create_short_id()
+        # generate sbom
+        self._npm_ci()
+        sbom = self._syft.scan(self._cwd)
+        self._grype_sbom_queue.put(SbomData(sbom_id, sbom))
+        # add transient dependencies to scan
+        for dep in _parse_dependency_tree(self._npm_ls()):
+            self._grype_dep_queue.put(DependencyData(snapshot_id, dep))
+        # return ids
+        return snapshot_id, sbom_id
+
+    def start(self, start: datetime, end: datetime, interval: int) -> None:
+        """
+        Start taking snapshot of repos at regular intervals
+
+        :param start: Datetime of start
+        :param end: Datetime to end
+        :param interval: Interval in days
+        """
+        cur_cutoff = start
+        interval_delta = timedelta(days=interval)
+        baseline_by_sha: dict[str, SnapshotData] = {}  # todo make set?
+        while cur_cutoff <= end:
+            timer = Timer()
+            loggy.info(f"Processing repo at {cur_cutoff.isoformat()}")
+            # check out repo to interval
+            sha, ts = self._checkout_at_date(cur_cutoff)
+            if not sha:
+                loggy.warn("No commit before cutoff, skipping", cutoff=cur_cutoff)
+                cur_cutoff += interval_delta
+                continue
+
+            # baseline: the lock file as committed
+            if sha in baseline_by_sha:
+                loggy.warn("No changes since last baseline, using cached snapshot")
+                self._db_queue.put((cur_cutoff, baseline_by_sha[sha]))
+            # else log new baseline
+            else:
+                loggy.info("Creating new baseline snapshot", sha=sha, interval=cur_cutoff)
+                snapshot_id, sbom_id = self._snapshot()
+                snapshot = SnapshotData(snapshot_id, True, sha, ts, sbom_id)
+                baseline_by_sha[sha] = snapshot
+                self._db_queue.put((cur_cutoff, snapshot))
+                loggy.info(f"Added new baseline snapshot", sha=sha, interval=cur_cutoff)
+                # db queue add (state_id, sha, 'baseline', cur_cutoff)
+
+            # projected: same commit, deps updated as of the cutoff
+            loggy.info("Creating new projected snapshot", sha=sha, interval=cur_cutoff)
+            self._exec(['git', 'reset', '--hard', 'HEAD'])
+            self._npm_update(cur_cutoff)
+            snapshot_id, sbom_id = self._snapshot()
+            self._db_queue.put((cur_cutoff, SnapshotData(snapshot_id, False, sha, ts, sbom_id)))
+            loggy.info(f"Added new projected snapshot", sha=sha, interval=cur_cutoff)
+
+            # increment to next interval
+            cur_cutoff += interval_delta
+            loggy.info(f"Processed repo at {cur_cutoff.isoformat()} in {timer.format_time()}s", sha=sha)
 
 
-def _parse_dependency_tree(tree: dict[str, Any]) -> list[tuple[int, NpmPackage, NpmPackage]]:
+def _parse_dependency_tree(tree: dict[str, Any]) -> list[Dependency]:
     """
     Parse `npm ls --all --json` dependency tree to get all transitive dependencies
 
@@ -183,7 +270,12 @@ def _parse_dependency_tree(tree: dict[str, Any]) -> list[tuple[int, NpmPackage, 
                 dist[c] = dist[node] + 1
                 queue.append(c)
 
-    # 3. Rows: (distance, parent_id, child_id)
-    return sorted(
-        ((dist[p] + 1, p, c) for p, c in edges), key=lambda r: r[0]
-    )
+    # Sort by distance
+    return sorted((Dependency(dist[p] + 1, p, c) for p, c in edges), key=lambda d: d.distance)
+
+
+def _create_short_id() -> str:
+    """
+    :return: 22 uuid
+    """
+    return base64.urlsafe_b64encode(uuid.uuid4().bytes).rstrip(b"=").decode()

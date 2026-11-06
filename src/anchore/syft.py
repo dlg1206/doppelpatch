@@ -13,7 +13,6 @@ import subprocess
 from typing import Any
 
 import loggy
-from loggy import Timer
 
 SYFT_BIN = "syft.exe" if platform.system() == "Windows" else "syft"
 SYFT_TIMEOUT = 60  # 1 minute timeout
@@ -68,8 +67,8 @@ class Syft:
         :raises TimeoutExpired: If the syft scan exceeds max timeout
         :return: Return code of the operation
         """
-        timer = Timer()
         result = subprocess.run([self._bin_path, 'dir:.', '-o', 'syft-json'],
+                                stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE,
                                 check=False,
                                 cwd=directory,
@@ -78,7 +77,6 @@ class Syft:
         # non-zero, non-one error
         if result.returncode:
             raise SyftScanFailure(directory, result.returncode, result.stderr.strip())
-        loggy.debug_info(f"Scanned in {timer.format_time()}s")
         # load into dict
         return json.loads(result.stdout.strip())
 
