@@ -5,3 +5,4 @@ pydb @ git+https://github.com/dlg1206/pydb.git@be76be7
 
 requests==2.34.2
 pyyaml==6.0.3
+python-dotenv==1.2.4
