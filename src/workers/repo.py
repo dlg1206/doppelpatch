@@ -5,9 +5,11 @@ Description: Worker for checking out versions of a repo
 
 @author Derek Garcia
 """
+import shutil
 import subprocess
 from datetime import datetime
-from subprocess import SubprocessError, DEVNULL
+from pathlib import Path
+from subprocess import DEVNULL, CalledProcessError
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -20,26 +22,27 @@ class RepoWorker:
 
         self._cwd = cwd if isinstance(cwd, str) else cwd.name
         self._branch = branch
+        self._node_modules = Path(f"{self._cwd}/node_modules")
 
         # check for git
         try:
             self._exec(['git', '-v'], use_cwd=False)
-        except SubprocessError as e:
+        except CalledProcessError as e:
             loggy.fatal("git is not installed", exception=e)
 
         # check for npm
         try:
             self._exec(['npm', '-v'], use_cwd=False)
-        except SubprocessError as e:
+        except CalledProcessError as e:
             loggy.fatal("npm is not installed", exception=e)
 
         # clone and setup repository
         try:
-            self._exec(['git', 'clone', '--filter=blob:none', repo_url, self._cwd])
+            self._exec(['git', 'clone', '--filter=blob:none', repo_url, self._cwd], quiet=False)
             self._exec(['git', 'sparse-checkout', 'set', '--no-cone', '/package.json', '/package-lock.json'],
                        cwd=self._cwd)
-        except SubprocessError as e:
-            loggy.fatal(f"Failed to checkout repo", exception=e, repo_url=repo_url)
+        except CalledProcessError as e:
+            loggy.fatal(f"Failed to checkout repo", exception=e, strderr=e.stderr, repo_url=repo_url)
 
     def _exec(self, args: list[str], quiet: bool = True, use_cwd: bool = True, **kwargs) -> None | str:
         """
@@ -50,7 +53,7 @@ class RepoWorker:
         :param use_cwd: Run command in cwd (Default: True)
         :param kwargs: Additional process args
         :returns: None if quiet is false, stdout otherwise
-        :raises SubprocessError: If shell command fails
+        :raises CalledProcessError: If shell command fails
         """
         params: dict[str, Any] = (
             {'stdout': DEVNULL, 'stderr': DEVNULL}
@@ -87,6 +90,29 @@ class RepoWorker:
         if not ts:
             raise RuntimeError(f"Failed to get commit timestamp of {sha}")
         return sha, datetime.fromtimestamp(int(ts))
+
+    def _npm_ci(self, clear_modules: bool = True) -> None:
+        """
+        Install dependencies with npm ci
+        :
+        :param clear_modules: Remove the old node_modules folder iff exist (Default: True)
+        """
+        if clear_modules and self._node_modules.exists():
+            shutil.rmtree(self._node_modules)
+        self._exec(['npm', 'ci', '--ignore-scripts', '--omit=dev'])
+
+    def _npm_update(self, cutoff: datetime) -> None:
+        """
+        Update the package-lock.json file to the latest packages as of a cutoff date
+
+        :param cutoff: Datetime of the cutoff
+        """
+        # rm old lock file iff exist
+        lock_file = Path(f"{self._cwd}/package-lock.json")
+        if lock_file.exists():
+            shutil.rmtree(lock_file)
+        # update
+        self._exec(['npm', 'install', f'--before={cutoff.strftime('%Y-%m-%dT%H:%M:%SZ')}', '--package-lock-only'])
 
     def start(self, start: datetime, end: datetime, interval: int = 30) -> None:
         pass
