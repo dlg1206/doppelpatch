@@ -179,7 +179,18 @@ class RepoWorker:
         # rm old lock file iff exist
         Path(f"{self._cwd}/package-lock.json").unlink(missing_ok=True)
         # update
-        self._exec(['npm', 'install', f'--before={cutoff.strftime('%Y-%m-%dT%H:%M:%SZ')}', '--package-lock-only'])
+        before = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._exec([
+            "npm", "install",
+            f"--before={before}",
+            "--package-lock-only",
+            # extra requests
+            "--no-audit", "--no-fund", "--no-progress",
+            # safety
+            "--ignore-scripts",
+            # use local cache
+            "--prefer-offline"
+        ], )
         loggy.debug_info(f"Updated lockfile in {timer.format_time()}s")
 
     def _npm_ls(self) -> dict[str, Any]:
@@ -239,7 +250,7 @@ class RepoWorker:
         baseline_by_sha: dict[str, SnapshotData] = {}
         while cur_cutoff <= end:
             timer = Timer()
-            loggy.info(f"Processing repo at {cur_cutoff.isoformat()}")
+            loggy.info(f"Processing repo at {cur_cutoff.strftime("%Y-%m-%d %H:%M:%S")}")
             # check out repo to interval
             commit = self._checkout_at_date(cur_cutoff, last_commit)
             if not commit:
