@@ -131,6 +131,20 @@ class SnapshotDatabase(SQLiteDatabase):
             'distance': dependency.distance
         })
 
+    def insert_cve(self, cve_id: str, published_at: datetime, cvss_v3_1: str | None):
+        """
+        Insert a new CVE
+
+        :param cve_id: CVE
+        :param published_at: Timestamp CVE was published in NVD
+        :param cvss_v3_1: Optional CVSS v3.1 score
+        """
+        self.insert(Table.CVES, {
+            'id': cve_id,
+            'published_at': published_at.isoformat(),
+            'cvss_v3_1': cvss_v3_1
+        }, or_ignore=True)
+
     def get_package_id(self, pkg: NpmPackage) -> int | None:
         """
         Get id of package in the database
@@ -152,6 +166,19 @@ class SnapshotDatabase(SQLiteDatabase):
         row = self.select(Table.DEPENDENCIES, ['id'],
                           where_equals={'parent_id': parent_id, 'child_id': child_id})
         return row[0][0] if row else None
+
+    def associate_cve_package(self, cve_id: str, package: NpmPackage) -> None:
+        """
+        Associate a package with a CVE
+
+        :param cve_id: CVE
+        :param package: Impacted package
+        """
+        pkg_id = self.get_package_id(package)
+        self.insert(Table.PACKAGE_CVES, {
+            'cve': cve_id,
+            'package_id': pkg_id
+        }, or_ignore=True)
 
 
 def _dict_to_compressed_str(data: dict[str, Any]) -> str:

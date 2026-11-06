@@ -193,6 +193,7 @@ class RepoWorker:
         :param end: Datetime to end
         :param interval: Interval in days
         """
+        loggy.debug_info("Starting Repo worker")
         cur_cutoff = start
         interval_delta = timedelta(days=interval)
         baseline_by_sha: dict[str, SnapshotData] = {}

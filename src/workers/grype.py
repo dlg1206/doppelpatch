@@ -58,7 +58,7 @@ class GrypeWorker:
         """
         futures = []
         max_workers = os.cpu_count() or DEFAULT_THREADS
-        loggy.info(f"Starting Grype worker using {max_workers} threads")
+        loggy.debug_info(f"Starting Grype worker using {max_workers} threads")
         with ThreadPoolExecutor(max_workers=max_workers) as exe:
             # poll the queue until hit none
             while True:
