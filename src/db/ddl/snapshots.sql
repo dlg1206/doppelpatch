@@ -4,19 +4,12 @@ CREATE TABLE IF NOT EXISTS commits
     commit_ts TEXT NOT NULL -- ISO 8601 UTC
 );
 
-CREATE TABLE IF NOT EXISTS sboms
-(
-    id   TEXT PRIMARY KEY,
-    sbom TEXT NOT NULL -- zlib compressed encoded with base64
-);
-
-
 CREATE TABLE IF NOT EXISTS snapshots
 (
     id         TEXT PRIMARY KEY,
     baseline   BOOLEAN NOT NULL,
     commit_sha TEXT    NOT NULL REFERENCES commits (sha),
-    sbom_id    TEXT    NOT NULL REFERENCES sboms (id)
+    sbom       TEXT    NOT NULL -- zlib compressed encoded with base64
 );
 
 CREATE TABLE IF NOT EXISTS repo_state

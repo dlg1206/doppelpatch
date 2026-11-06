@@ -34,6 +34,10 @@ class Dependency:
     parent: NpmPackage
     child: NpmPackage
 
+    def __str__(self) -> str:
+        # child depends on parent
+        return f"{self.child} -> {self.parent}"
+
 
 #
 # DB items
@@ -41,7 +45,7 @@ class Dependency:
 @dataclass(frozen=True)
 class SnapshotData:
     """Snapshot"""
-    snapshot_id: str
+    id: str
     is_baseline: bool
     commit_sha: str
     commit_ts: datetime
@@ -53,10 +57,3 @@ class SbomData:
     """SBOM data"""
     id: str  # short id of sbom
     sbom: Path
-
-
-@dataclass(frozen=True)
-class DependencyData:
-    """Dependency data"""
-    snapshot_id: str
-    dependency: Dependency

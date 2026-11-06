@@ -54,21 +54,22 @@ class Syft:
         loggy.debug_info(f"Using syft {version}")
         # ensure auto updates are off
         os.environ["SYFT_CHECK_FOR_APP_UPDATE"] = "false"
-        # ensure just using jar scanner
+        # ensure just using js scanner
         os.environ["SYFT_DEFAULT_CATALOGERS"] = "javascript"
+        os.environ["SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES"] = 'false'
 
     def scan(self, directory: str) -> dict[str, Any]:
         """
-        Scan repo to generate an sbom
+        Scan package-lock.json to generate an SBOM from
 
-        :param directory: Path to repo to scan
+        :param directory: Path to directory to scan
         :return: Syft SBOM
         :raises SyftScanFailure: If syft fails to scan
         :raises TimeoutExpired: If the syft scan exceeds max timeout
         """
         timer = Timer()
         try:
-            result = subprocess.run([self._bin_path, 'dir:.', '-o', 'syft-json'],
+            result = subprocess.run([self._bin_path, 'file:package-lock.json', '-o', 'syft-json'],
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE,
                                     check=False,
