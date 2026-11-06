@@ -99,7 +99,7 @@ def main() -> None:
     parser.add_argument("-b", "--branch",
                         metavar="<branch>",
                         type=str,
-                        help="Branch to fetch commits from (Default: main)",
+                        help="Target release branch to follow commits from (Default: main)",
                         default="main")
 
     parser.add_argument("-db", "--snapshot-database",
