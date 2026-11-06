@@ -56,4 +56,4 @@ class SnapshotData:
 class SbomData:
     """SBOM data"""
     id: str  # short id of sbom
-    sbom: Path
+    sbom_path: Path
