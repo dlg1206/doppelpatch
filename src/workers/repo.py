@@ -7,6 +7,8 @@ Description: Worker for checking out versions of a repo
 """
 import base64
 import json
+import secrets
+import string
 import subprocess
 import uuid
 from collections import deque
@@ -291,8 +293,9 @@ def _parse_dependency_tree(tree: dict[str, Any]) -> list[Dependency]:
     return sorted((Dependency(dist[p] + 1, p, c) for p, c in edges), key=lambda d: d.distance)
 
 
-def _create_short_id() -> str:
+_ALPHABET = string.ascii_letters + string.digits  # 62 chars
+def _create_short_id(length: int = 8) -> str:
     """
-    :return: 22 uuid
+    :return: 8 char uuid
     """
-    return base64.urlsafe_b64encode(uuid.uuid4().bytes).rstrip(b"=").decode()
+    return "".join(secrets.choice(_ALPHABET) for _ in range(length))
