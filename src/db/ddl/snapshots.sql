@@ -65,7 +65,7 @@ CREATE INDEX IF NOT EXISTS idx_snapshot_edges_edge_id ON snapshot_edges (edge_id
 CREATE TABLE IF NOT EXISTS cves
 (
     id              TEXT PRIMARY KEY, -- e.g. CVE-2024-12345
-    published_at    TEXT NOT NULL,    -- ISO 8601 UTC
+    published_at    TEXT,    -- ISO 8601 UTC
     cvss_v3_1_score REAL CHECK (cvss_v3_1_score BETWEEN 0 AND 10)
 ) STRICT;
 

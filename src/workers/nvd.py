@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import loggy
 import requests
 from loggy import Timer
+from requests import HTTPError
 
 from db.snapshot_database import SnapshotDatabase
 from workers.models import GrypeData
@@ -93,11 +94,20 @@ class NvdWorker:
         if grype_data.cve in self._cve_cache:
             loggy.debug_warn("Seen CVE, skipping NVD search", cve=grype_data.cve)
         else:
-            self._db.insert_cve(grype_data.cve, *self._fetch_cve(grype_data.cve))
-            loggy.info("Added new cve", cve=grype_data.cve)
-            self._cve_cache.add(grype_data.cve)
-        # associate cve
-        self._db.associate_cve_package(grype_data.cve, grype_data.package)
+            try:
+                self._db.insert_cve(grype_data.cve, *self._fetch_cve(grype_data.cve))
+                loggy.info("Added new cve", cve=grype_data.cve)
+                self._cve_cache.add(grype_data.cve)
+            except HTTPError as e:
+                status = e.response.status_code if e.response is not None else None
+                loggy.error("NVD fetch failed - adding empty CVE",
+                            cve=grype_data.cve,
+                            status_code=status,
+                            url=e.response.url if e.response is not None else None)
+                self._db.insert_cve(grype_data.cve, None)
+
+            # associate cve
+            self._db.associate_cve_package(grype_data.cve, grype_data.package)
 
     def start(self) -> None:
         """

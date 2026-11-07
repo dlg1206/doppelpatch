@@ -132,7 +132,7 @@ class SnapshotDatabase(SQLiteDatabase):
             'distance': dependency.distance
         })
 
-    def insert_cve(self, cve_id: str, published_at: datetime, cvss_v3_1: float | None):
+    def insert_cve(self, cve_id: str, published_at: datetime | None, cvss_v3_1: float | None):
         """
         Insert a new CVE
 
@@ -142,7 +142,7 @@ class SnapshotDatabase(SQLiteDatabase):
         """
         self.insert(Table.CVES, {
             'id': cve_id,
-            'published_at': published_at.isoformat(),
+            'published_at': published_at.isoformat() if published_at else None,
             'cvss_v3_1_score': cvss_v3_1
         }, or_ignore=True)
 
