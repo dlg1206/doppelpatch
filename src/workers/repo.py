@@ -6,6 +6,7 @@ Description: Worker for checking out versions of a repo
 @author Derek Garcia
 """
 import json
+import os
 import secrets
 import string
 import subprocess
@@ -116,7 +117,7 @@ class RepoWorker:
         :raises CalledProcessError: If shell command fails
         """
         params: dict[str, Any] = (
-            {'stdout': DEVNULL, 'stderr': subprocess.PIPE}
+            {'stdout': DEVNULL, 'stderr': subprocess.PIPE, 'text': True}
             if quiet else
             {'capture_output': True, 'text': True}
         )
@@ -124,8 +125,14 @@ class RepoWorker:
             params['cwd'] = self._cwd
 
         loggy.debug_info("Running shell command", cmd=f"{' '.join(args)}")
-        out = subprocess.run(args, check=check, **{**params, **kwargs})
-        return None if out.stdout is None else out.stdout.strip()
+        try:
+            out = subprocess.run(args, check=check, **{**params, **kwargs})
+            return None if out.stdout is None else out.stdout.strip()
+        except subprocess.CalledProcessError as e:
+            loggy.debug_error("Command failed",
+                              cmd=' '.join(args),
+                              stderr=(e.stderr or b'').decode() if isinstance(e.stderr, bytes) else e.stderr)
+            raise
 
     def _missing_manifests(self) -> list[str]:
         """
@@ -190,7 +197,11 @@ class RepoWorker:
             "--ignore-scripts",
             # use local cache
             "--prefer-offline"
-        ], )
+        ],
+            stdin=subprocess.DEVNULL,
+            timeout=100,  # raises TimeoutExpired instead of hanging
+            env={**os.environ, "CI": "true"},  # disables interactive behavior
+        )
         loggy.debug_info(f"Updated lockfile in {timer.format_time()}s")
 
     def _npm_ls(self) -> dict[str, Any]:
@@ -206,19 +217,22 @@ class RepoWorker:
         return json.loads(output)
 
     def _create_and_save_snapshot(self,
-                                  interval_ts: datetime,
+                                  cutoff: datetime,
                                   is_baseline: bool,
                                   commit: _Commit) -> SnapshotData:
         """
         Install the packages in the current state of the repo and capture dependency details
 
-        :param interval_ts: Timestamp of the repo
+        :param cutoff: Timestamp of the repo
         :param is_baseline: If is baseline snapshot
         :param commit: Snapshot commit
         :return: Captured snapshot data
         :raises SyftScanFailure: If syft fails to scan
         :raises TimeoutExpired: If the syft scan exceeds max timeout
         """
+        # don't update the baseline
+        if not is_baseline:
+            self._npm_update(cutoff)
         # init ids
         sbom_id = _create_short_id()
         snapshot_id = _create_short_id()
@@ -229,7 +243,7 @@ class RepoWorker:
         self._grype_queue.put(SbomData(sbom_id, Path(f.name)))
         # save the snapshot
         snapshot = SnapshotData(snapshot_id, is_baseline, commit.short, commit.ts, sbom_id)
-        self._db.insert_snapshot(interval_ts, snapshot, sbom_data)
+        self._db.insert_snapshot(cutoff, snapshot, sbom_data)
         # save the packages / dependency in the db
         for dep in _parse_dependency_tree(self._npm_ls()):
             self._db.insert_dependency(snapshot_id, dep)
@@ -277,17 +291,16 @@ class RepoWorker:
                     snapshot = self._create_and_save_snapshot(cur_cutoff, True, commit)
                     baseline_by_sha[commit.sha] = snapshot
                     loggy.info(f"Added new baseline snapshot", **log_params, snapshot_id=snapshot.id)
-                except SyftScanFailure | TimeoutExpired as e:
-                    loggy.error(e, **log_params)
+                except (SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
+                    loggy.error("Failed to create baseline snapshot, skipping", execption=e, **log_params)
 
             # projected: same commit, deps updated as of the cutoff
             loggy.info("Creating new projected snapshot", **log_params)
-            self._npm_update(cur_cutoff)
             try:
                 snapshot = self._create_and_save_snapshot(cur_cutoff, False, commit)
                 loggy.info("Added new projected snapshot", **log_params, snapshot_id=snapshot.id)
-            except SyftScanFailure | TimeoutExpired as e:
-                loggy.error(e, **log_params)
+            except (SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
+                loggy.error("Failed to create projected snapshot, skipping", execption=e, **log_params)
             # increment to next interval
             cur_cutoff += timedelta(days=interval)
             loggy.info(f"Processed repo {timer.format_time()}s", **log_params)
