@@ -6,7 +6,6 @@ Description: Worker for checking out versions of a repo
 @author Derek Garcia
 """
 import json
-import os
 import secrets
 import string
 import subprocess
@@ -41,6 +40,26 @@ class _Commit:
         return self.sha[:8]
 
 
+class NpmUpdateError(RuntimeError):
+    """npm install failed"""
+
+    def __init__(self):
+        """
+        Create new NpmUpdateError
+        """
+        super().__init__("Failed to update package-lock.json")
+
+
+class NpmDependencyTreeError(RuntimeError):
+    """npm ls failed"""
+
+    def __init__(self):
+        """
+        Create new NpmDependencyTreeError
+        """
+        super().__init__("Failed generated the package dependency tree")
+
+
 class RepoWorker:
     """Worker for creating snapshots of a repo"""
 
@@ -50,7 +69,8 @@ class RepoWorker:
                  repo_url: str,
                  branch: str,
                  cwd: str | TemporaryDirectory,
-                 grype_queue: Queue[SbomData | None]):
+                 grype_queue: Queue[SbomData | None],
+                 use_legacy: bool = False):
         """
         Create new repo worker
 
@@ -60,12 +80,18 @@ class RepoWorker:
         :param branch: Branch of the repo to get commits from
         :param cwd: Current working directory
         :param grype_queue: Queue to process with grype
+        :param use_legacy: Use the `--legacy-peer-deps` flag (Default: False)
         """
 
         self._syft = syft
         self._db = database
         self._cwd = cwd if isinstance(cwd, str) else cwd.name
         self._branch = branch
+        self._use_legacy = use_legacy
+
+        if self._use_legacy:
+            loggy.warn("Using --legacy-peer-deps: peer dependencies are not installed or validated")
+            loggy.warn("SBOM/vulnerability results for this project may be incomplete")
 
         # data queues
         self._grype_queue = grype_queue
@@ -153,7 +179,6 @@ class RepoWorker:
         if cutoff.tzinfo is None:
             cutoff = cutoff.replace(tzinfo=timezone.utc)
         ts_cutoff = int(cutoff.timestamp())
-
         # get sha
         sha = self._exec(
             # --first-parent ignores other branches
@@ -181,13 +206,13 @@ class RepoWorker:
         Update the package-lock.json file to the latest packages as of a cutoff date
 
         :param cutoff: Datetime of the cutoff
+        :raises NpmUpdateError: If fail to update the lock file
         """
-        timer = Timer()
         # rm old lock file iff exist
         Path(f"{self._cwd}/package-lock.json").unlink(missing_ok=True)
         # update
         before = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
-        self._exec([
+        args = [
             "npm", "install",
             f"--before={before}",
             "--package-lock-only",
@@ -197,39 +222,51 @@ class RepoWorker:
             "--ignore-scripts",
             # use local cache
             "--prefer-offline"
-        ],
-            stdin=subprocess.DEVNULL,
-            timeout=100,  # raises TimeoutExpired instead of hanging
-            env={**os.environ, "CI": "true"},  # disables interactive behavior
-        )
-        loggy.debug_info(f"Updated lockfile in {timer.format_time()}s")
+        ]
+        if self._use_legacy:
+            args.append("--legacy-peer-deps")
+        try:
+            timer = Timer()
+            self._exec(args, stdin=subprocess.DEVNULL, timeout=100)
+            loggy.debug_info(f"Updated lockfile in {timer.format_time()}s")
+        except (CalledProcessError, TimeoutExpired) as e:
+            raise NpmUpdateError() from e
 
     def _npm_ls(self) -> dict[str, Any]:
         """
         Load the npm dependency tree into a dict for parsing
 
         :return: JSON dependency tree
-        :raises RuntimeError: If fail to generate tree
+        :raises NpmDependencyTreeError: If fail to generate tree
         """
-        output = self._exec(['npm', 'ls', '--all', '--omit=dev', '--json', '--package-lock-only'], quiet=False)
-        if output is None:
-            raise RuntimeError("Failed to load dependency tree")
-        return json.loads(output)
+        args = ['npm', 'ls', '--all', '--omit=dev', '--json', '--package-lock-only']
+        if self._use_legacy:
+            args.append("--legacy-peer-deps")
+        try:
+            output = self._exec(args, quiet=False)
+            if output is None:
+                raise NpmDependencyTreeError()
+            return json.loads(output)
+        except (CalledProcessError, TimeoutExpired) as e:
+            raise NpmDependencyTreeError() from e
 
     def _create_and_save_snapshot(self,
                                   cutoff: datetime,
                                   is_baseline: bool,
-                                  commit: _Commit) -> SnapshotData:
+                                  commit: _Commit) -> str:
         """
         Install the packages in the current state of the repo and capture dependency details
 
         :param cutoff: Timestamp of the repo
         :param is_baseline: If is baseline snapshot
         :param commit: Snapshot commit
-        :return: Captured snapshot data
+        :return: snapshot id
+        :raises NpmUpdateError: If failed to update the lock file
         :raises SyftScanFailure: If syft fails to scan
         :raises TimeoutExpired: If the syft scan exceeds max timeout
         """
+        log_params = {'cutoff': cutoff.strftime("%Y-%m-%d %H:%M:%S"), 'commit': commit.short}
+        loggy.info(f"Creating new {'baseline' if is_baseline else 'projected'} snapshot", **log_params)
         # don't update the baseline
         if not is_baseline:
             self._npm_update(cutoff)
@@ -243,12 +280,21 @@ class RepoWorker:
         self._grype_queue.put(SbomData(sbom_id, Path(f.name)))
         # save the snapshot
         snapshot = SnapshotData(snapshot_id, is_baseline, commit.short, commit.ts, sbom_id)
+        log_params['snapshot_id'] = snapshot.id
         self._db.insert_snapshot(cutoff, snapshot, sbom_data)
-        # save the packages / dependency in the db
-        for dep in _parse_dependency_tree(self._npm_ls()):
-            self._db.insert_dependency(snapshot_id, dep)
-        # return snapshot
-        return snapshot
+        loggy.info(f"Added new {'baseline' if is_baseline else 'projected'} snapshot", **log_params)
+        try:
+            # attempt save the packages / dependency in the db
+            for dep in _parse_dependency_tree(self._npm_ls()):
+                self._db.insert_dependency(snapshot_id, dep)
+            loggy.info(f"Saved {'baseline' if is_baseline else 'projected'} snapshot dependencies", **log_params)
+        except NpmDependencyTreeError:
+            loggy.error(
+                f"Failed to generate the dependency tree for new {'baseline' if is_baseline else 'projected'} snapshot",
+                **log_params
+            )
+        # always return snapshot
+        return snapshot_id
 
     def start(self, start: datetime, end: datetime, interval: int) -> None:
         """
@@ -261,7 +307,7 @@ class RepoWorker:
         loggy.debug_info("Starting Repo worker")
         cur_cutoff = start
         last_commit = None
-        baseline_by_sha: dict[str, SnapshotData] = {}
+        baseline_by_sha: dict[str, str] = {}
         while cur_cutoff <= end:
             timer = Timer()
             loggy.info(f"Processing repo at {cur_cutoff.strftime("%Y-%m-%d %H:%M:%S")}")
@@ -282,25 +328,23 @@ class RepoWorker:
             # baseline: the lock file as committed
             if commit.sha in baseline_by_sha:
                 loggy.warn("No changes since last baseline, using cached snapshot",
-                           **log_params, snapshot_id=baseline_by_sha[commit.sha].id)
-                self._db.log_repo_state(cur_cutoff, baseline_by_sha[commit.sha].id)
+                           **log_params,
+                           snapshot_id=baseline_by_sha[commit.sha])
+                self._db.log_repo_state(cur_cutoff, baseline_by_sha[commit.sha])
             # else create new baseline
             else:
-                loggy.info("Creating new baseline snapshot", **log_params)
                 try:
-                    snapshot = self._create_and_save_snapshot(cur_cutoff, True, commit)
-                    baseline_by_sha[commit.sha] = snapshot
-                    loggy.info(f"Added new baseline snapshot", **log_params, snapshot_id=snapshot.id)
-                except (SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
-                    loggy.error("Failed to create baseline snapshot, skipping", execption=e, **log_params)
+                    baseline_by_sha[commit.sha] = self._create_and_save_snapshot(cur_cutoff, True, commit)
+                except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
+                    loggy.error("Failed to create baseline snapshot, skipping",
+                                execption=e, stderr=str(e), **log_params)
 
             # projected: same commit, deps updated as of the cutoff
-            loggy.info("Creating new projected snapshot", **log_params)
             try:
-                snapshot = self._create_and_save_snapshot(cur_cutoff, False, commit)
-                loggy.info("Added new projected snapshot", **log_params, snapshot_id=snapshot.id)
-            except (SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
-                loggy.error("Failed to create projected snapshot, skipping", execption=e, **log_params)
+                self._create_and_save_snapshot(cur_cutoff, False, commit)
+            except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
+                loggy.error("Failed to create projected snapshot, skipping",
+                            execption=e, stderr=str(e), **log_params)
             # increment to next interval
             cur_cutoff += timedelta(days=interval)
             loggy.info(f"Processed repo {timer.format_time()}s", **log_params)

@@ -73,7 +73,7 @@ class NvdWorker:
                              params={'cveID': cve}, headers=self._headers, allow_redirects=True, timeout=999)
             r.raise_for_status()
             data = r.json()
-            loggy.debug_info(f"Queried NVD in {timer.format_time()}s", url=r.url)
+            # loggy.debug_info(f"Queried NVD in {timer.format_time()}s", url=r.url)
         finally:
             self._next_request_at = datetime.now() + timedelta(seconds=self._interval)
 
@@ -104,7 +104,7 @@ class NvdWorker:
                             cve=grype_data.cve,
                             status_code=status,
                             url=e.response.url if e.response is not None else None)
-                self._db.insert_cve(grype_data.cve, None)
+                self._db.insert_cve(grype_data.cve, None, None)
 
             # associate cve
             self._db.associate_cve_package(grype_data.cve, grype_data.package)

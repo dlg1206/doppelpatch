@@ -72,7 +72,7 @@ class Syft:
         # err if lock file dne
         if not Path(f"{directory}/package-lock.json").is_file():
             raise FileNotFoundError("package-lock.json file does not exists in the requested directory")
-
+        loggy.info(f"Scanning {directory}/package-lock.json")
         timer = Timer()
         result = subprocess.run([self._bin_path, 'file:package-lock.json', '-o', 'syft-json'],
                                 stdout=subprocess.PIPE,
@@ -85,7 +85,7 @@ class Syft:
         if result.returncode:
             raise SyftScanFailure(directory, result.returncode, result.stderr.strip())
         # load into dict
-        loggy.info(f"Scanned in {timer.format_time()}s")
+        loggy.info(f"Scanned {directory}/package-lock.json in {timer.format_time()}s")
         return json.loads(result.stdout.strip())
 
     def get_version(self) -> str:
