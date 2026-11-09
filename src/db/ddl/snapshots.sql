@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS snapshot_edges
 (
     snapshot_id TEXT    NOT NULL REFERENCES snapshots (id),
     edge_id     INTEGER NOT NULL REFERENCES package_edges (id),
-    distance    INTEGER NOT NULL CHECK (distance >= 0), -- hops from root
+    distance    INTEGER NOT NULL CHECK (distance >= 0), -- hops from root, distance child is from root
     PRIMARY KEY (snapshot_id, edge_id)
 ) STRICT, WITHOUT ROWID;
 
