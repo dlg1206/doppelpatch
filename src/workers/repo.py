@@ -6,7 +6,6 @@ Description: Worker for checking out versions of a repo
 @author Derek Garcia
 """
 import json
-import math
 import secrets
 import string
 import subprocess
@@ -17,7 +16,7 @@ from pathlib import Path
 from queue import Queue
 from subprocess import DEVNULL, CalledProcessError, TimeoutExpired
 from tempfile import TemporaryDirectory, NamedTemporaryFile
-from typing import Any
+from typing import Any, Iterator
 
 import loggy
 from loggy import Timer
@@ -40,7 +39,7 @@ class _Commit:
         """
         :return: Shorten 7 char commit sha
         """
-        return self.sha[:8]
+        return self.sha[:7]
 
 
 class NpmUpdateError(RuntimeError):
@@ -186,25 +185,20 @@ class RepoWorker:
             datetime.fromisoformat(d).astimezone(timezone.utc)
             for d in timestamps.split()
         )
-        return (dates[0].replace(hour=23, minute=59, second=59, microsecond=999999),
-                dates[-1].replace(hour=23, minute=59, second=59, microsecond=999999))
+        return dates[0], dates[-1]
 
     def _checkout_at_date(self, cutoff: datetime, last_commit: _Commit | None = None) -> _Commit:
         """
-        Checkout the repo as it was at the cutoff date
+        Check out the newest commit on the tracked branch at or before `cutoff`.
 
-        :param cutoff: Datetime of the cutoff
+        :param cutoff: Datetime of the cutoff, inclusive
         :return: The latest commit sha and timestamp as of the cutoff
         :raises RuntimeError: If cannot get the timestamp of the commit
         """
-        # guard against non utc timestamps
-        if cutoff.tzinfo is None:
-            cutoff = cutoff.replace(tzinfo=timezone.utc)
-        ts_cutoff = int(cutoff.timestamp())
         # get sha
         sha = self._exec(
             # --first-parent ignores other branches
-            ["git", "rev-list", "-n", "1", "--first-parent", f"--before={ts_cutoff}", self._branch],
+            ["git", "rev-list", "-n", "1", "--first-parent", f"--before={cutoff.timestamp()}", self._branch],
             quiet=False
         )
         # error if couldn't check out
@@ -215,7 +209,7 @@ class RepoWorker:
             loggy.warn("No new commits, skipping checkout", commit=last_commit.short)
             return last_commit
         # checkout if new commit
-        loggy.info("Checking out commit", commit=sha[:8])
+        loggy.info("Checking out commit", commit=sha[:7])
         self._exec(["git", "checkout", "-f", '--detach', sha])  # detach tells git sha is always commit, never branch
         ts = self._exec(['git', 'show', '-s', '--format=%ct', 'HEAD'], quiet=False)
         if not ts:
@@ -227,7 +221,8 @@ class RepoWorker:
         """
         Update the package-lock.json file to the latest packages as of a cutoff date
 
-        :param cutoff: Datetime of the cutoff
+        :param cutoff: Datetime of the cutoff, inclusive
+        :raises ValueError: If cutoff is not timezone-aware
         :raises NpmUpdateError: If fail to update the lock file
         """
         # rm old lock file iff exist
@@ -323,63 +318,69 @@ class RepoWorker:
         Start taking snapshot of repos at regular intervals
 
         :param interval: Interval in days
-        :param start: Optional datetime to start at (Default: First commit)
-        :param end: Optional datetime to end at (Default: Last commit)
+        :param start: Optional start date of commits to fetch, inclusive (Default: first commit)
+        :param end: Optional end date of commits to fetch, inclusive (Default: latest commit)
         """
         loggy.debug_info("Starting Repo worker")
+        # pre-compute cutoff dates
         first_dt, last_dt = self._get_first_and_lastest_commit_ts()
         if not start:
-            loggy.debug_info("No start date provided, using first commit", after=first_dt.strftime(_TIME_FMT))
-        cur_cutoff = start or first_dt
+            loggy.debug_warn("No before date provided, using first commit", after=first_dt.strftime(_TIME_FMT))
+        start_ts = _midnight_utc(start or first_dt)
         if not end:
-            loggy.debug_info("No end date provided, using latest commit", before=last_dt.strftime(_TIME_FMT))
-        until_dt = (end or last_dt)
+            loggy.debug_warn("No after date provided, using latest commit", before=last_dt.strftime(_TIME_FMT))
+        # ensure EOD
+        end_ts = (_midnight_utc(end or last_dt)
+                  .replace(hour=23, minute=59, second=59, microsecond=999000, tzinfo=timezone.utc))
+
+        cutoffs = list(_cutoffs(start_ts, end_ts, interval))
+        loggy.info("Fetching commits",
+                   start_inclusive=start_ts.strftime(_TIME_FMT),
+                   end_exclusive=end_ts.strftime(_TIME_FMT),
+                   interval_days=interval, snapshots=len(cutoffs))
+
         last_commit = None
         baseline_by_sha: dict[str, str] = {}
-        loggy.info(
-            f"Fetching commits from [{cur_cutoff.strftime(_TIME_FMT)}, {until_dt.strftime(_TIME_FMT)}] at {interval} day intervals",
-            estimated_snaphots=math.ceil((until_dt - cur_cutoff).days / interval))
-        while cur_cutoff <= until_dt:
-            timer = Timer()
-            loggy.info(f"Processing repo at {cur_cutoff.strftime(_TIME_FMT)}")
-            # check out repo to interval
-            commit = self._checkout_at_date(cur_cutoff, last_commit)
-            if not commit:
-                loggy.warn("No commit before cutoff, skipping", cutoff=cur_cutoff.strftime(_TIME_FMT))
-                cur_cutoff += timedelta(days=interval)
+        # for inclusive cutoffs
+        for cutoff in cutoffs:
+            try:
+                commit = self._checkout_at_date(cutoff, last_commit)
+            except RuntimeError:
+                loggy.warn("No commit before cutoff, skipping", cutoff=cutoff.strftime(_TIME_FMT))
                 continue
-            log_params = {'cutoff': cur_cutoff.strftime(_TIME_FMT), 'commit': commit.short}
+            # successful checkout
+            timer = Timer()
+            log_params = {'cutoff': cutoff.strftime(_TIME_FMT), 'commit': commit.short}
             # ensure both package.json files are present
             missing_manifests = self._missing_manifests()
             if missing_manifests:
                 loggy.error("Missing required manifest files, skipping commit", **log_params, missing=missing_manifests)
-                cur_cutoff += timedelta(days=interval)
                 continue
-
+            loggy.info(f"Processing repo", **log_params)
             # baseline: the lock file as committed
             if commit.sha in baseline_by_sha:
                 loggy.warn("No changes since last baseline, using cached snapshot",
                            **log_params,
                            snapshot_id=baseline_by_sha[commit.sha])
-                self._db.log_repo_state(cur_cutoff, baseline_by_sha[commit.sha])
+                self._db.log_repo_state(cutoff, baseline_by_sha[commit.sha])
             # else create new baseline
             else:
                 try:
-                    baseline_by_sha[commit.sha] = self._create_and_save_snapshot(cur_cutoff, True, commit)
+                    baseline_by_sha[commit.sha] = self._create_and_save_snapshot(cutoff, True, commit)
                 except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
                     loggy.error("Failed to create baseline snapshot, skipping",
                                 execption=e, stderr=str(e), **log_params)
 
             # projected: same commit, deps updated as of the cutoff
             try:
-                self._create_and_save_snapshot(cur_cutoff, False, commit)
+                self._create_and_save_snapshot(cutoff, False, commit)
             except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
                 loggy.error("Failed to create projected snapshot, skipping",
                             execption=e, stderr=str(e), **log_params)
-            # increment to next interval
-            cur_cutoff += timedelta(days=interval)
+            # done
             loggy.info(f"Processed repo {timer.format_time()}s", **log_params)
 
+        # done
         loggy.warn("Completed all snapshots, poisoning queues")
         self._grype_queue.put(None)
 
@@ -442,3 +443,36 @@ def _create_short_id(length: int = 8) -> str:
     :return: 8 char uuid
     """
     return "".join(secrets.choice(_ALPHABET) for _ in range(length))
+
+
+def _midnight_utc(dt: datetime) -> datetime:
+    """
+    Convert datetime to midnight UTC
+
+    :param dt: Datetime to convert
+    :return: datetime as midnight UTC
+    """
+    return dt.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _cutoffs(start: datetime, end: datetime, interval: int) -> Iterator[datetime]:
+    """
+    Yield the exclusive cutoffs at which to snapshot the repo.
+
+    :param start: Midnight UTC of the first day to include (inclusive)
+    :param end: Midnight UTC of the day after the last day to include (inclusive)
+    :param interval: Days between cutoffs, must be positive
+    :return: Timezone-aware cutoffs in ascending order, each exclusive: a commit
+        belongs to a snapshot if its time is strictly before the cutoff
+    :raises ValueError: If interval is not positive or end is not after start
+    """
+    if interval < 1:
+        raise ValueError(f"interval must be positive, got {interval}")
+    if end <= start:
+        raise ValueError(f"end ({end.isoformat()}) must be after start ({start.isoformat()})")
+    cur = start + timedelta(days=1)  # end of the first day
+    while cur < end:
+        yield cur
+        cur += timedelta(days=interval)
+    # return the last ts
+    yield end

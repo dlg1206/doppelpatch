@@ -40,8 +40,8 @@ def _execute(ss_db_path: str,
     :param repo_url: URL of npm project to clone and take snapshots of
     :param branch: Branch of the repo to get commits from
     :param interval: Intervals in days to take snapshots
-    :param start: Optional start date of commits to fetch
-    :param end: Optional end date of commits to fetch
+    :param start: Optional start date of commits to fetch, inclusive
+    :param end: Optional end date of commits to fetch, inclusive
     :param use_legacy: Use the `--legacy-peer-deps` flag (Default: False)
     """
 
@@ -59,7 +59,7 @@ def _execute(ss_db_path: str,
         timer = Timer()
         with ThreadPoolExecutor(max_workers=3) as exe:
             futures = [
-                exe.submit(repo_worker.start, interval, start, end, ),
+                exe.submit(repo_worker.start, interval, start, end),
                 exe.submit(grype_worker.start),
                 exe.submit(nvd_worker.start)
             ]
@@ -136,8 +136,7 @@ def main() -> None:
 
     # parse args
     start = (
-        datetime.strptime(args.start_date, "%m/%d/%Y")
-        .replace(hour=23, minute=59, second=59, microsecond=999000, tzinfo=timezone.utc)
+        datetime.strptime(args.start_date, "%m/%d/%Y").replace(tzinfo=timezone.utc)
     ) if args.start_date else None
     end = (
         datetime.strptime(args.end_date, "%m/%d/%Y")
