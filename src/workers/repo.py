@@ -7,6 +7,7 @@ Description: Worker for checking out versions of a repo
 """
 import json
 import secrets
+import shutil
 import string
 import subprocess
 from collections import deque
@@ -78,7 +79,8 @@ class RepoWorker:
                  branch: str,
                  cwd: str | TemporaryDirectory,
                  grype_queue: Queue[SbomData | None],
-                 use_legacy: bool = False):
+                 use_legacy: bool = False,
+                 generate_lock_file: bool = False):
         """
         Create new repo worker
 
@@ -89,6 +91,7 @@ class RepoWorker:
         :param cwd: Current working directory
         :param grype_queue: Queue to process with grype
         :param use_legacy: Use the `--legacy-peer-deps` flag (Default: False)
+        :param generate_lock_file: Use `npm install` to generate a lockfile if one does not exist (Default: False)
         """
 
         self._syft = syft
@@ -96,6 +99,7 @@ class RepoWorker:
         self._cwd = cwd if isinstance(cwd, str) else cwd.name
         self._branch = branch
         self._use_legacy = use_legacy
+        self._generate_lock_file = generate_lock_file
 
         if self._use_legacy:
             loggy.warn("Using --legacy-peer-deps: peer dependencies are not installed or validated")
@@ -251,6 +255,7 @@ class RepoWorker:
         # checkout if new commit
         loggy.info("Checking out commit", commit=sha[:7])
         self._exec(["git", "checkout", "-f", '--detach', sha])  # detach tells git sha is always commit, never branch
+        self._exec(["git", "clean", "-fdx", "--", "package-lock.json"])  # remove any generated lock files
         ts = self._exec(['git', 'show', '-s', '--format=%ct', 'HEAD'], quiet=False)
         if not ts:
             raise RuntimeError(f"Failed to get commit timestamp of {sha}")
@@ -281,31 +286,40 @@ class RepoWorker:
         # checkout commit
         return self._checkout_commit(sha)
 
-    def _npm_update(self, cutoff: datetime) -> None:
+    def _npm_install(self, cutoff: datetime | None = None, update_only: bool = True) -> None:
         """
-        Update the package-lock.json file to the latest packages as of a cutoff date
+        Install npm packages and update the package-lock.json file to the latest packages as of a cutoff date
 
-        :param cutoff: Datetime of the cutoff, inclusive
+        :param cutoff: Optional datetime of the cutoff, inclusive (Default: None)
+        :param update_only: Only update the lock file (Default: True)
         :raises ValueError: If cutoff is not timezone-aware
         :raises NpmUpdateError: If fail to update the lock file
         """
         # rm old lock file iff exist
         Path(f"{self._cwd}/package-lock.json").unlink(missing_ok=True)
-        # update
-        before = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
+        # rm any old dependencies iff exists
+        node_modules = Path(self._cwd) / "node_modules"
+        if node_modules.exists():
+            shutil.rmtree(node_modules)
         args = [
-            "npm", "install",
-            f"--before={before}",
-            "--package-lock-only",
+            'npm', 'install',
             # extra requests
-            "--no-audit", "--no-fund", "--no-progress",
+            '--no-audit', '--no-fund', '--no-progress',
             # safety
-            "--ignore-scripts",
+            '--ignore-scripts',
             # use local cache
-            "--prefer-offline"
+            '--prefer-offline'
         ]
+        # add cutoff if provided
+        if cutoff:
+            args.append(f"--before={cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")}")
+        # update only lockfile
+        if update_only:
+            args.append('--package-lock-only')
+        # add legacy deps if using
         if self._use_legacy:
             args.append("--legacy-peer-deps")
+        # update
         try:
             timer = Timer()
             self._exec(args, stdin=subprocess.DEVNULL, timeout=100)
@@ -352,7 +366,7 @@ class RepoWorker:
         loggy.info(f"Creating new {'baseline' if is_baseline else 'projected'} snapshot", **log_params)
         # don't update the baseline
         if not is_baseline:
-            self._npm_update(cutoff)
+            self._npm_install(cutoff)
         # init ids
         sbom_id = _create_short_id()
         snapshot_id = _create_short_id()
@@ -412,8 +426,14 @@ class RepoWorker:
         timer = Timer()
         missing_manifests = self._missing_manifests()
         if missing_manifests:
-            loggy.error("Missing required manifest files, skipping commit", **log_params, missing=missing_manifests)
-            return
+            # generate by installing packages if only missing package-lock.json
+            if self._generate_lock_file and not len(set(missing_manifests) - {'package-lock.json'}):
+                loggy.warn("Missing package-lock.json, attempting to generate by installing packages", **log_params)
+                self._npm_install(update_only=False)
+            else:
+                loggy.error("Missing required manifest files, skipping commit", **log_params, missing=missing_manifests)
+                return
+
         loggy.info("Processing repo", **log_params)
 
         # baseline: the lock file as committed
@@ -494,7 +514,9 @@ class RepoWorker:
         :return: List of targets to process
         """
         seen: set[str] = set()
-        for commit in self._get_tag_commits(tag_regex, start, end):
+        commits = self._get_tag_commits(tag_regex, start, end)
+        loggy.info(f"Found {len(commits)} refs to process")
+        for commit in commits:
             if commit.sha in seen:  # several tags can point at one commit
                 loggy.warn("Tag points at an already processed commit, skipping",
                            ref=commit.tag, commit=commit.short)

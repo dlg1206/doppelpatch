@@ -48,6 +48,7 @@ def _execute(ss_db_path: str,
              start: datetime | None,
              end: datetime | None,
              use_legacy: bool,
+             install: bool,
              interval: int,
              tag_regex: re.Pattern | None) -> None:
     """
@@ -59,6 +60,7 @@ def _execute(ss_db_path: str,
     :param start: Optional start date of commits to fetch, inclusive
     :param end: Optional end date of commits to fetch, inclusive
     :param use_legacy: Use the `--legacy-peer-deps` flag
+    :param install: Use `npm install` to generate a lockfile if one does not exist
     :param interval: Intervals in days to take snapshots
     :param tag_regex: Tag regex to use when searching for releases
     """
@@ -70,7 +72,7 @@ def _execute(ss_db_path: str,
     # create workers
     db = SnapshotDatabase(ss_db_path)
     with TemporaryDirectory() as tmp:
-        repo_worker = RepoWorker(Syft(), db, repo_url, branch, tmp, grype_queue, use_legacy)
+        repo_worker = RepoWorker(Syft(), db, repo_url, branch, tmp, grype_queue, use_legacy, install)
         grype_worker = GrypeWorker(Grype(), grype_queue, nvd_queue)
         nvd_worker = NvdWorker(db, nvd_queue)
         # start the workers
@@ -142,6 +144,9 @@ def main() -> None:
     parser.add_argument("--legacy",
                         action='store_true',
                         help="Use the --legacy-peer-deps flag for npm operations")
+    parser.add_argument("--install",
+                        action='store_true',
+                        help="Actually install dependencies if the package-lock.json file is missing")
 
     # either interval or release
     mode = parser.add_mutually_exclusive_group()
@@ -179,7 +184,7 @@ def main() -> None:
     if start and end and start > end:
         parser.error("start date must not be after end date")
 
-    _execute(args.snapshot_database, args.repo_url, args.branch, start, end, args.legacy,
+    _execute(args.snapshot_database, args.repo_url, args.branch, start, end, args.legacy, args.install,
              interval=args.interval or DEFAULT_INTERVAL, tag_regex=args.releases)
 
 
