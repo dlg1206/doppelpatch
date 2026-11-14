@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import loggy
@@ -64,27 +65,28 @@ class Syft:
 
         :param directory: Path to directory to scan
         :return: Syft SBOM
+        :raises FileNotFoundError: If directory does not contain package-lock.json file
         :raises SyftScanFailure: If syft fails to scan
         :raises TimeoutExpired: If the syft scan exceeds max timeout
         """
+        # err if lock file dne
+        if not Path(f"{directory}/package-lock.json").is_file():
+            raise FileNotFoundError("package-lock.json file does not exists in the requested directory")
+        loggy.info(f"Scanning {directory}/package-lock.json")
         timer = Timer()
-        try:
-            result = subprocess.run([self._bin_path, 'file:package-lock.json', '-o', 'syft-json'],
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE,
-                                    check=False,
-                                    cwd=directory,
-                                    text=True,
-                                    timeout=SYFT_TIMEOUT)
-            # non-zero, non-one error
-            if result.returncode:
-                raise SyftScanFailure(directory, result.returncode, result.stderr.strip())
-            # load into dict
-            loggy.info(f"Scanned in {timer.format_time()}s")
-            return json.loads(result.stdout.strip())
-        except SyftScanFailure as e:
-            loggy.debug_error(f"Failed in {timer.format_time()}s", exception=e)
-            raise
+        result = subprocess.run([self._bin_path, 'file:package-lock.json', '-o', 'syft-json'],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                check=False,
+                                cwd=directory,
+                                text=True,
+                                timeout=SYFT_TIMEOUT)
+        # non-zero, non-one error
+        if result.returncode:
+            raise SyftScanFailure(directory, result.returncode, result.stderr.strip())
+        # load into dict
+        loggy.info(f"Scanned {directory}/package-lock.json in {timer.format_time()}s")
+        return json.loads(result.stdout.strip())
 
     def get_version(self) -> str:
         """

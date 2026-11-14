@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import loggy
 import requests
 from loggy import Timer
+from requests import HTTPError
 
 from db.snapshot_database import SnapshotDatabase
 from workers.models import GrypeData
@@ -56,7 +57,7 @@ class NvdWorker:
         if delay > 0:
             time.sleep(delay)
 
-    def _fetch_cve(self, cve: str) -> tuple[datetime, str | None]:
+    def _fetch_cve(self, cve: str) -> tuple[datetime, float | None]:
         """
         Fetch CVE from NVD
 
@@ -72,7 +73,7 @@ class NvdWorker:
                              params={'cveID': cve}, headers=self._headers, allow_redirects=True, timeout=999)
             r.raise_for_status()
             data = r.json()
-            loggy.debug_info(f"Queried NVD in {timer.format_time()}s", url=r.url)
+            # loggy.debug_info(f"Queried NVD in {timer.format_time()}s", url=r.url)
         finally:
             self._next_request_at = datetime.now() + timedelta(seconds=self._interval)
 
@@ -81,7 +82,7 @@ class NvdWorker:
         published_at = datetime.fromisoformat(cve['published']).replace(tzinfo=timezone.utc)
         cvss_v3_1 = cve['metrics'].get('cvssMetricV31', [])
         # return cvss v3.1 if available
-        return published_at, cvss_v3_1[0]['cvssData']['baseScore'] if cvss_v3_1 else None
+        return published_at, float(cvss_v3_1[0]['cvssData']['baseScore']) if cvss_v3_1 else None
 
     def _handle_grype_data(self, grype_data: GrypeData) -> None:
         """
@@ -89,14 +90,24 @@ class NvdWorker:
 
         :param grype_data: Vulnerabilty data
         """
+        # fetch details from nvd if needed
         if grype_data.cve in self._cve_cache:
-            loggy.warn("Seen CVE, skipping NVD search", cve=grype_data.cve)
+            loggy.debug_warn("Seen CVE, skipping NVD search", cve=grype_data.cve)
         else:
-            self._db.insert_cve(grype_data.cve, *self._fetch_cve(grype_data.cve))
-            loggy.info("Added new cve", cve=grype_data.cve)
-            self._cve_cache.add(grype_data.cve)
-        # associate cve
-        self._db.associate_cve_package(grype_data.cve, grype_data.package)
+            try:
+                self._db.insert_cve(grype_data.cve, *self._fetch_cve(grype_data.cve))
+                loggy.info("Added new cve", cve=grype_data.cve)
+                self._cve_cache.add(grype_data.cve)
+            except HTTPError as e:
+                status = e.response.status_code if e.response is not None else None
+                loggy.error("NVD fetch failed - adding empty CVE",
+                            cve=grype_data.cve,
+                            status_code=status,
+                            url=e.response.url if e.response is not None else None)
+                self._db.insert_cve(grype_data.cve, None, None)
+
+            # associate cve
+            self._db.associate_cve_package(grype_data.cve, grype_data.package)
 
     def start(self) -> None:
         """

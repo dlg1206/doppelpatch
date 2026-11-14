@@ -26,7 +26,13 @@ from workers.repo import RepoWorker
 PROGRAM_NAME = "dpatch"
 
 
-def _execute(repo_url: str, branch: str, start: datetime, end: datetime, ss_db_path: str, interval: int) -> None:
+def _execute(repo_url: str,
+             branch: str,
+             start: datetime,
+             end: datetime,
+             ss_db_path: str,
+             interval: int,
+             use_legacy: bool) -> None:
     """
     Execute command
 
@@ -36,6 +42,7 @@ def _execute(repo_url: str, branch: str, start: datetime, end: datetime, ss_db_p
     :param end: End date of CVEs to fetch
     :param ss_db_path: Path to the SQLite database to store results in
     :param interval: Intervals in days to take snapshots
+    :param use_legacy: Use the `--legacy-peer-deps` flag (Default: False)
     """
 
     # create data queues
@@ -45,7 +52,7 @@ def _execute(repo_url: str, branch: str, start: datetime, end: datetime, ss_db_p
     # create workers
     db = SnapshotDatabase(ss_db_path)
     with TemporaryDirectory() as tmp:
-        repo_worker = RepoWorker(Syft(), db, repo_url, branch, tmp, grype_queue)
+        repo_worker = RepoWorker(Syft(), db, repo_url, branch, tmp, grype_queue, use_legacy)
         grype_worker = GrypeWorker(Grype(), grype_queue, nvd_queue)
         nvd_worker = NvdWorker(db, nvd_queue)
         # start the workers
@@ -99,7 +106,7 @@ def main() -> None:
     parser.add_argument("-b", "--branch",
                         metavar="<branch>",
                         type=str,
-                        help="Branch to fetch commits from (Default: main)",
+                        help="Target release branch to follow commits from (Default: main)",
                         default="main")
 
     parser.add_argument("-db", "--snapshot-database",
@@ -112,6 +119,9 @@ def main() -> None:
                         type=str,
                         help="Interval to create snapshots (Default: 30 days)",
                         default=30)
+    parser.add_argument("--legacy",
+                        action='store_true',
+                        help="Use the --legacy-peer-deps flag for npm operations")
 
     args = parser.parse_args()
     # set logging level
@@ -134,7 +144,7 @@ def main() -> None:
     if start > end:
         parser.error("start date must not be after end date")
 
-    _execute(args.repo_url, args.branch, start, end, args.snapshot_database, args.interval)
+    _execute(args.repo_url, args.branch, start, end, args.snapshot_database, args.interval, args.legacy)
 
 
 if __name__ == "__main__":
