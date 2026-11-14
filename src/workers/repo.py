@@ -6,6 +6,7 @@ Description: Worker for checking out versions of a repo
 @author Derek Garcia
 """
 import json
+import math
 import secrets
 import string
 import subprocess
@@ -24,6 +25,8 @@ from loggy import Timer
 from anchore.syft import Syft, SyftScanFailure
 from db.snapshot_database import SnapshotDatabase
 from workers.models import NpmPackage, Dependency, SnapshotData, SbomData
+
+_TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
 
 @dataclass(frozen=True)
@@ -167,6 +170,25 @@ class RepoWorker:
         """
         return [f for f in ('package.json', 'package-lock.json') if not Path(f"{self._cwd}/{f}").is_file()]
 
+    def _get_first_and_lastest_commit_ts(self) -> tuple[datetime, datetime]:
+        """
+        Get the end of day timestamps for the first and last commits
+
+        :return: Datetime of first and latest commit in UTC
+        :raises RuntimeError: If fail to get the git log
+        """
+        timestamps = self._exec(["git", "log", "--format=%cI"], quiet=False)
+        # error if couldn't check out
+        if not timestamps:
+            raise RuntimeError("Failed to get the commit timestamps for the repository")
+        # sort and return first and last
+        dates = sorted(
+            datetime.fromisoformat(d).astimezone(timezone.utc)
+            for d in timestamps.split()
+        )
+        return (dates[0].replace(hour=23, minute=59, second=59, microsecond=999999),
+                dates[-1].replace(hour=23, minute=59, second=59, microsecond=999999))
+
     def _checkout_at_date(self, cutoff: datetime, last_commit: _Commit | None = None) -> _Commit:
         """
         Checkout the repo as it was at the cutoff date
@@ -265,7 +287,7 @@ class RepoWorker:
         :raises SyftScanFailure: If syft fails to scan
         :raises TimeoutExpired: If the syft scan exceeds max timeout
         """
-        log_params = {'cutoff': cutoff.strftime("%Y-%m-%d %H:%M:%S"), 'commit': commit.short}
+        log_params = {'cutoff': cutoff.strftime(_TIME_FMT), 'commit': commit.short}
         loggy.info(f"Creating new {'baseline' if is_baseline else 'projected'} snapshot", **log_params)
         # don't update the baseline
         if not is_baseline:
@@ -296,28 +318,37 @@ class RepoWorker:
         # always return snapshot
         return snapshot_id
 
-    def start(self, start: datetime, end: datetime, interval: int) -> None:
+    def start(self, interval: int, start: datetime | None = None, end: datetime | None = None) -> None:
         """
         Start taking snapshot of repos at regular intervals
 
-        :param start: Datetime of start
-        :param end: Datetime to end
         :param interval: Interval in days
+        :param start: Optional datetime to start at (Default: First commit)
+        :param end: Optional datetime to end at (Default: Last commit)
         """
         loggy.debug_info("Starting Repo worker")
-        cur_cutoff = start
+        first_dt, last_dt = self._get_first_and_lastest_commit_ts()
+        if not start:
+            loggy.debug_info("No start date provided, using first commit", after=first_dt.strftime(_TIME_FMT))
+        cur_cutoff = start or first_dt
+        if not end:
+            loggy.debug_info("No end date provided, using latest commit", before=last_dt.strftime(_TIME_FMT))
+        until_dt = (end or last_dt)
         last_commit = None
         baseline_by_sha: dict[str, str] = {}
-        while cur_cutoff <= end:
+        loggy.info(
+            f"Fetching commits from [{cur_cutoff.strftime(_TIME_FMT)}, {until_dt.strftime(_TIME_FMT)}] at {interval} day intervals",
+            estimated_snaphots=math.ceil((until_dt - cur_cutoff).days / interval))
+        while cur_cutoff <= until_dt:
             timer = Timer()
-            loggy.info(f"Processing repo at {cur_cutoff.strftime("%Y-%m-%d %H:%M:%S")}")
+            loggy.info(f"Processing repo at {cur_cutoff.strftime(_TIME_FMT)}")
             # check out repo to interval
             commit = self._checkout_at_date(cur_cutoff, last_commit)
             if not commit:
-                loggy.warn("No commit before cutoff, skipping", cutoff=cur_cutoff.strftime("%Y-%m-%d %H:%M:%S"))
+                loggy.warn("No commit before cutoff, skipping", cutoff=cur_cutoff.strftime(_TIME_FMT))
                 cur_cutoff += timedelta(days=interval)
                 continue
-            log_params = {'cutoff': cur_cutoff.strftime("%Y-%m-%d %H:%M:%S"), 'commit': commit.short}
+            log_params = {'cutoff': cur_cutoff.strftime(_TIME_FMT), 'commit': commit.short}
             # ensure both package.json files are present
             missing_manifests = self._missing_manifests()
             if missing_manifests:

@@ -26,22 +26,22 @@ from workers.repo import RepoWorker
 PROGRAM_NAME = "dpatch"
 
 
-def _execute(repo_url: str,
+def _execute(ss_db_path: str,
+             repo_url: str,
              branch: str,
-             start: datetime,
-             end: datetime,
-             ss_db_path: str,
              interval: int,
+             start: datetime | None,
+             end: datetime | None,
              use_legacy: bool) -> None:
     """
     Execute command
 
+    :param ss_db_path: Path to the SQLite database to store results in
     :param repo_url: URL of npm project to clone and take snapshots of
     :param branch: Branch of the repo to get commits from
-    :param start: Start date of CVEs to fetch
-    :param end: End date of CVEs to fetch
-    :param ss_db_path: Path to the SQLite database to store results in
     :param interval: Intervals in days to take snapshots
+    :param start: Optional start date of commits to fetch
+    :param end: Optional end date of commits to fetch
     :param use_legacy: Use the `--legacy-peer-deps` flag (Default: False)
     """
 
@@ -59,7 +59,7 @@ def _execute(repo_url: str,
         timer = Timer()
         with ThreadPoolExecutor(max_workers=3) as exe:
             futures = [
-                exe.submit(repo_worker.start, start, end, interval),
+                exe.submit(repo_worker.start, interval, start, end, ),
                 exe.submit(grype_worker.start),
                 exe.submit(nvd_worker.start)
             ]
@@ -91,14 +91,16 @@ def main() -> None:
                         help="Run in silent mode",
                         default=False)
 
-    parser.add_argument("start_date",
+    parser.add_argument("-sd", "--start-date",
                         metavar="<start-date>",
                         type=str,
-                        help="Start date of repo history in MM/DD/YYYY format")
-    parser.add_argument("end_date",
+                        help="Optional start date of repo history in MM/DD/YYYY format (utc) (Default: first commit)"
+                        )
+    parser.add_argument("-ed", "--end-date",
                         metavar="<end-date>",
                         type=str,
-                        help="End date of repo history in MM/DD/YYYY format")
+                        help="Optional end date of repo history in MM/DD/YYYY format  (utc) (Default: lastest commit)"
+                        )
     parser.add_argument("repo_url",
                         metavar="<repo-url>",
                         type=str,
@@ -136,15 +138,15 @@ def main() -> None:
     start = (
         datetime.strptime(args.start_date, "%m/%d/%Y")
         .replace(hour=23, minute=59, second=59, microsecond=999000, tzinfo=timezone.utc)
-    )
+    ) if args.start_date else None
     end = (
         datetime.strptime(args.end_date, "%m/%d/%Y")
         .replace(hour=23, minute=59, second=59, microsecond=999000, tzinfo=timezone.utc)
-    )
-    if start > end:
+    ) if args.end_date else None
+    if start and end and start > end:
         parser.error("start date must not be after end date")
 
-    _execute(args.repo_url, args.branch, start, end, args.snapshot_database, args.interval, args.legacy)
+    _execute(args.snapshot_database, args.repo_url, args.branch, args.interval, start, end, args.legacy)
 
 
 if __name__ == "__main__":
