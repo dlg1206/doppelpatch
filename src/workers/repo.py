@@ -14,9 +14,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Queue
+from re import Pattern
 from subprocess import DEVNULL, CalledProcessError, TimeoutExpired
 from tempfile import TemporaryDirectory, NamedTemporaryFile
-from typing import Any, Iterator
+from typing import Any, Iterator, Iterable
 
 import loggy
 from loggy import Timer
@@ -26,6 +27,7 @@ from db.snapshot_database import SnapshotDatabase
 from workers.models import NpmPackage, Dependency, SnapshotData, SbomData
 
 _TIME_FMT = "%Y-%m-%d %H:%M:%S"
+DEFAULT_INTERVAL = 30
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,7 @@ class _Commit:
     """repo commit"""
     sha: str
     ts: datetime
+    tag: str | None = None
 
     @property
     def short(self) -> str:
@@ -40,6 +43,9 @@ class _Commit:
         :return: Shorten 7 char commit sha
         """
         return self.sha[:7]
+
+
+type _Target = tuple[datetime, _Commit, dict]
 
 
 class NpmUpdateError(RuntimeError):
@@ -119,7 +125,6 @@ class RepoWorker:
                 '--filter=blob:none',
                 '--no-checkout',  # skip checking out HEAD / latest commit - will almost immediately reset
                 '--single-branch', '--branch', self._branch,  # only follow target / release branch
-                '--no-tags',
                 repo_url, self._cwd,
             ])
             self._exec(['git', 'sparse-checkout', 'set', '--no-cone', '/package.json', '/package-lock.json'],
@@ -165,6 +170,7 @@ class RepoWorker:
     def _missing_manifests(self) -> list[str]:
         """
         Check if package.json files are present
+
         :return: Missing manifest files
         """
         return [f for f in ('package.json', 'package-lock.json') if not Path(f"{self._cwd}/{f}").is_file()]
@@ -187,6 +193,70 @@ class RepoWorker:
         )
         return dates[0], dates[-1]
 
+    def _get_tag_commits(self, tag_regex: Pattern | None = None,
+                         start: datetime | None = None,
+                         end: datetime | None = None) -> list[_Commit]:
+        """
+        Fetch tags to create snapshots from
+
+        :param tag_regex: Optional tag regex to match againsts (Default: None)
+        :param start: Optional date to get tags before, inclusive (Default: None)
+        :param end: Optional date to get tags after, inclusive (Default: None)
+        :return: List of valid tag commits ordered from oldest to newest
+        :raises ValueError: If start or end do not have time zones
+        :raises RuntimeError: If could not fetch tags
+        """
+        if (start and start.tzinfo is None) or (end and end.tzinfo is None):
+            raise ValueError("start and end must be timezone-aware")
+
+        # %(*...) fields peel annotated tags to the commit; they're empty for lightweight tags
+        fmt = "%(refname:short)\t%(objectname)\t%(*objectname)\t%(committerdate:unix)\t%(*committerdate:unix)"
+        out = self._exec(["git", "for-each-ref", "refs/tags", f"--format={fmt}"], quiet=False)
+        if not out:
+            raise RuntimeError("Failed to get tags")
+
+        tagged_commits: list[_Commit] = []
+        for line in out.splitlines():
+            name, obj, peeled_obj, ts, peeled_ts = line.split("\t")
+            sha = peeled_obj or obj
+            # reject if not match tag regex, if using
+            if tag_regex and not tag_regex.search(name):
+                loggy.debug_warn("Dropping tag", tag=name, reason="Fails regex")
+                continue
+            # for annotated tags, the peeled value is the commit's date; otherwise the ref is the commit
+            commit_ts = int(peeled_ts or ts)
+            dt = datetime.fromtimestamp(commit_ts, tz=timezone.utc)
+            # reject if outside timeframe, if using
+            if start and dt < start:
+                loggy.debug_warn("Dropping tag", tag=name, reason="Before start date")
+                continue
+            if end and dt > end:
+                loggy.debug_warn("Dropping tag", tag=name, reason="After end date")
+                continue
+            # valid
+            loggy.debug_info("Add new tag", tag=name)
+            tagged_commits.append(_Commit(sha, dt, tag=name))
+
+        # sort by commits time asec
+        return sorted(tagged_commits, key=lambda c: c.ts)
+
+    def _checkout_commit(self, sha: str) -> _Commit:
+        """
+        Check out a commit
+
+        :param sha: commit sha
+        :return: The latest commit sha and timestamp as of the cutoff
+        :raises RuntimeError: If cannot get the timestamp of the commit
+        """
+        # checkout if new commit
+        loggy.info("Checking out commit", commit=sha[:7])
+        self._exec(["git", "checkout", "-f", '--detach', sha])  # detach tells git sha is always commit, never branch
+        ts = self._exec(['git', 'show', '-s', '--format=%ct', 'HEAD'], quiet=False)
+        if not ts:
+            raise RuntimeError(f"Failed to get commit timestamp of {sha}")
+        # return new commit
+        return _Commit(sha, datetime.fromtimestamp(int(ts), tz=timezone.utc))
+
     def _checkout_at_date(self, cutoff: datetime, last_commit: _Commit | None = None) -> _Commit:
         """
         Check out the newest commit on the tracked branch at or before `cutoff`.
@@ -208,14 +278,8 @@ class RepoWorker:
         if last_commit and sha == last_commit.sha:
             loggy.warn("No new commits, skipping checkout", commit=last_commit.short)
             return last_commit
-        # checkout if new commit
-        loggy.info("Checking out commit", commit=sha[:7])
-        self._exec(["git", "checkout", "-f", '--detach', sha])  # detach tells git sha is always commit, never branch
-        ts = self._exec(['git', 'show', '-s', '--format=%ct', 'HEAD'], quiet=False)
-        if not ts:
-            raise RuntimeError(f"Failed to get commit timestamp of {sha}")
-        # return new commit
-        return _Commit(sha, datetime.fromtimestamp(int(ts), tz=timezone.utc))
+        # checkout commit
+        return self._checkout_commit(sha)
 
     def _npm_update(self, cutoff: datetime) -> None:
         """
@@ -283,6 +347,8 @@ class RepoWorker:
         :raises TimeoutExpired: If the syft scan exceeds max timeout
         """
         log_params = {'cutoff': cutoff.strftime(_TIME_FMT), 'commit': commit.short}
+        if commit.tag:
+            log_params['red'] = commit.tag
         loggy.info(f"Creating new {'baseline' if is_baseline else 'projected'} snapshot", **log_params)
         # don't update the baseline
         if not is_baseline:
@@ -313,15 +379,79 @@ class RepoWorker:
         # always return snapshot
         return snapshot_id
 
-    def start(self, interval: int, start: datetime | None = None, end: datetime | None = None) -> None:
+    # ---- shared per-snapshot work ------------------------------------------------
+
+    def _run(self, targets: Iterable[_Target]) -> None:
         """
-        Start taking snapshot of repos at regular intervals
+        Snapshot every target
+
+        :param targets: Collection of targets to snapshot
+        """
+        baseline_by_sha: dict[str, str] = {}
+        try:
+            for as_of, commit, extra in targets:
+                self._snapshot(as_of, commit, baseline_by_sha, {**extra, "commit": commit.short})
+        finally:
+            # always release the consumer, even if a target raised
+            loggy.warn("Completed all snapshots, poisoning queues")
+            self._grype_queue.put(None)
+
+    def _snapshot(self,
+                  as_of: datetime,
+                  commit: _Commit,
+                  baseline_by_sha: dict[str, str],
+                  log_params: dict) -> None:
+        """
+        Baseline + projected snapshot for the commit that is currently checked out.
+
+        :param as_of: The snapshot timestamp
+        :param commit: Current commit
+        :param baseline_by_sha: Cached baseline snapshots
+        :param log_params: Additional details to include with log messages
+        """
+        timer = Timer()
+        missing_manifests = self._missing_manifests()
+        if missing_manifests:
+            loggy.error("Missing required manifest files, skipping commit", **log_params, missing=missing_manifests)
+            return
+        loggy.info("Processing repo", **log_params)
+
+        # baseline: the lock file as committed
+        if commit.sha in baseline_by_sha:
+            loggy.warn("No changes since last baseline, using cached snapshot",
+                       **log_params, snapshot_id=baseline_by_sha[commit.sha])
+            self._db.log_repo_state(as_of, baseline_by_sha[commit.sha])
+        else:
+            try:
+                baseline_by_sha[commit.sha] = self._create_and_save_snapshot(as_of, True, commit)
+            except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
+                loggy.error("Failed to create baseline snapshot, skipping",
+                            error=e, stderr=str(e), **log_params)
+
+        # projected: same commit, deps updated as of the timestamp
+        try:
+            self._create_and_save_snapshot(as_of, False, commit)
+        except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
+            loggy.error("Failed to create projected snapshot, skipping",
+                        error=e, stderr=str(e), **log_params)
+
+        loggy.info(f"Processed repo {timer.format_time()}s", **log_params)
+
+    # ---- the two modes: only target generation differs ---------------------------
+
+    def _interval_targets(self,
+                          interval: int,
+                          start: datetime | None,
+                          end: datetime | None) -> Iterator[_Target]:
+        """
+        Create targets using intervals
 
         :param interval: Interval in days
-        :param start: Optional start date of commits to fetch, inclusive (Default: first commit)
-        :param end: Optional end date of commits to fetch, inclusive (Default: latest commit)
+        :param start: Start date of commits to fetch, inclusive (Default: first commit)
+        :param end: Rnd date of commits to fetch, inclusive (Default: latest commit)
+        :return: List of targets to process
         """
-        loggy.debug_info("Starting Repo worker")
+
         # pre-compute cutoff dates
         first_dt, last_dt = self._get_first_and_lastest_commit_ts()
         if not start:
@@ -340,49 +470,65 @@ class RepoWorker:
                    interval_days=interval, snapshots=len(cutoffs))
 
         last_commit = None
-        baseline_by_sha: dict[str, str] = {}
-        # for inclusive cutoffs
         for cutoff in cutoffs:
             try:
                 commit = self._checkout_at_date(cutoff, last_commit)
             except RuntimeError:
                 loggy.warn("No commit before cutoff, skipping", cutoff=cutoff.strftime(_TIME_FMT))
                 continue
-            # successful checkout
-            timer = Timer()
-            log_params = {'cutoff': cutoff.strftime(_TIME_FMT), 'commit': commit.short}
-            # ensure both package.json files are present
-            missing_manifests = self._missing_manifests()
-            if missing_manifests:
-                loggy.error("Missing required manifest files, skipping commit", **log_params, missing=missing_manifests)
+            last_commit = commit
+            # the checkout is done before the yield, and the consumer finishes the
+            # snapshot before the generator resumes, so the working tree is never stale
+            yield cutoff, commit, {"cutoff": cutoff.strftime(_TIME_FMT)}
+
+    def _release_targets(self,
+                         tag_regex: Pattern | None,
+                         start: datetime | None,
+                         end: datetime | None) -> Iterator[_Target]:
+        """
+        Create targets using tags / releases
+
+        :param tag_regex: Optional tag regex to match againsts
+        :param start: Optional date to get tags before, inclusive
+        :param end: Optional date to get tags after, inclusive
+        :return: List of targets to process
+        """
+        seen: set[str] = set()
+        for commit in self._get_tag_commits(tag_regex, start, end):
+            if commit.sha in seen:  # several tags can point at one commit
+                loggy.warn("Tag points at an already processed commit, skipping",
+                           ref=commit.tag, commit=commit.short)
                 continue
-            loggy.info(f"Processing repo", **log_params)
-            # baseline: the lock file as committed
-            if commit.sha in baseline_by_sha:
-                loggy.warn("No changes since last baseline, using cached snapshot",
-                           **log_params,
-                           snapshot_id=baseline_by_sha[commit.sha])
-                self._db.log_repo_state(cutoff, baseline_by_sha[commit.sha])
-            # else create new baseline
-            else:
-                try:
-                    baseline_by_sha[commit.sha] = self._create_and_save_snapshot(cutoff, True, commit)
-                except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
-                    loggy.error("Failed to create baseline snapshot, skipping",
-                                execption=e, stderr=str(e), **log_params)
+            seen.add(commit.sha)
+            self._checkout_commit(commit.sha)
+            yield commit.ts, commit, {"timestamp": commit.ts.strftime(_TIME_FMT), "ref": commit.tag}
 
-            # projected: same commit, deps updated as of the cutoff
-            try:
-                self._create_and_save_snapshot(cutoff, False, commit)
-            except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
-                loggy.error("Failed to create projected snapshot, skipping",
-                            execption=e, stderr=str(e), **log_params)
-            # done
-            loggy.info(f"Processed repo {timer.format_time()}s", **log_params)
+    def start_intervals(self, interval: int, start: datetime | None = None, end: datetime | None = None) -> None:
+        """
+        Create snapshot timelines using intervals
 
-        # done
-        loggy.warn("Completed all snapshots, poisoning queues")
-        self._grype_queue.put(None)
+        :param interval: Interval in days
+        :param start: Start date of commits to fetch, inclusive (Default: first commit)
+        :param end: Rnd date of commits to fetch, inclusive (Default: latest commit)
+        :return: List of targets to process
+        """
+
+        loggy.debug_info("Starting Repo worker - using intervals")
+        self._run(self._interval_targets(interval, start, end))
+
+    def start_releases(self, tag_regex: Pattern | None = None,
+                       start: datetime | None = None,
+                       end: datetime | None = None) -> None:
+        """
+        Create snapshot timelines using tags/ releases
+
+        :param tag_regex: Optional tag regex to match againsts
+        :param start: Optional date to get tags before, inclusive
+        :param end: Optional date to get tags after, inclusive
+        :return: List of targets to process
+        """
+        loggy.debug_info("Starting Repo worker - using tags")
+        self._run(self._release_targets(tag_regex, start, end))
 
 
 def _parse_dependency_tree(tree: dict[str, Any]) -> list[Dependency]:
