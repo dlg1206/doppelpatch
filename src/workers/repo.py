@@ -25,7 +25,7 @@ from loggy import Timer
 
 from anchore.syft import Syft, SyftScanFailure
 from db.snapshot_database import SnapshotDatabase
-from workers.models import NpmPackage, Dependency, SnapshotData, SbomData
+from common.models import NpmPackage, NpmDependency, SnapshotData, SbomData
 
 _TIME_FMT = "%Y-%m-%d %H:%M:%S"
 DEFAULT_INTERVAL = 30
@@ -553,7 +553,7 @@ class RepoWorker:
         self._run(self._release_targets(tag_regex, start, end))
 
 
-def _parse_dependency_tree(tree: dict[str, Any]) -> list[Dependency]:
+def _parse_dependency_tree(tree: dict[str, Any]) -> list[NpmDependency]:
     """
     Parse `npm ls --all --json` dependency tree to get all transitive dependencies
 
@@ -600,7 +600,7 @@ def _parse_dependency_tree(tree: dict[str, Any]) -> list[Dependency]:
                 queue.append(c)
 
     # Sort by distance
-    return sorted((Dependency(dist[p] + 1, p, c) for p, c in edges), key=lambda d: d.distance)
+    return sorted((NpmDependency(dist[p] + 1, p, c) for p, c in edges), key=lambda d: d.distance)
 
 
 _ALPHABET = string.ascii_letters + string.digits  # 62 chars

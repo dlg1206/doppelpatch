@@ -15,7 +15,7 @@ from typing import Any
 from pydb.common.base_table import BaseTable
 from pydb.sqlite import SQLiteDatabase
 
-from workers.models import SnapshotData, Dependency, NpmPackage
+from common.models import SnapshotData, NpmDependency, NpmPackage
 
 DDL_LOCATION = f"{Path(__file__).resolve().parent}/ddl"
 
@@ -85,7 +85,7 @@ class SnapshotDatabase(SQLiteDatabase):
                 'latest_snapshot_id': snapshot_id,
             })
 
-    def insert_dependency(self, snapshot_id: str, dependency: Dependency) -> None:
+    def insert_dependency(self, snapshot_id: str, dependency: NpmDependency) -> None:
         """
         Insert a dependency
 

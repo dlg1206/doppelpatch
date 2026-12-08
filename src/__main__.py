@@ -21,7 +21,7 @@ from anchore.grype import Grype
 from anchore.syft import Syft
 from db.snapshot_database import SnapshotDatabase
 from workers.grype import GrypeWorker
-from workers.models import SbomData, GrypeData
+from common.models import SbomData, GrypeData
 from workers.nvd import NvdWorker
 from workers.repo import RepoWorker, DEFAULT_INTERVAL
 

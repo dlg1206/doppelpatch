@@ -9,6 +9,26 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+TIME_FMT = "%Y-%m-%d %H:%M:%S"
+
+@dataclass(frozen=True)
+class Commit:
+    """repo commit"""
+    sha: str
+    ts: datetime
+    tag: str | None = None
+
+    @property
+    def short(self) -> str:
+        """
+        :return: Shorten 7 char commit sha
+        """
+        return self.sha[:7]
+
+
+#
+# npm
+#
 
 @dataclass(frozen=True)
 class NpmPackage:
@@ -28,7 +48,7 @@ class NpmPackage:
 
 
 @dataclass(frozen=True)
-class Dependency:
+class NpmDependency:
     """npm dependency"""
     distance: int  # distance from the root
     parent: NpmPackage

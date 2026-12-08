@@ -12,7 +12,7 @@ from subprocess import TimeoutExpired
 import loggy
 
 from anchore.grype import Grype, GrypeScanFailure
-from workers.models import SbomData, NpmPackage, GrypeData
+from common.models import SbomData, NpmPackage, GrypeData
 
 
 class GrypeWorker:
