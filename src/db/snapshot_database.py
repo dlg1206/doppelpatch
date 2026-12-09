@@ -15,7 +15,8 @@ from typing import Any
 from pydb.common.base_table import BaseTable
 from pydb.sqlite import SQLiteDatabase
 
-from common.models import SnapshotData, NpmDependency, NpmPackage
+from common.models import NpmDependency, NpmPackage
+from repo.repository import TargetCommit
 
 DDL_LOCATION = f"{Path(__file__).resolve().parent}/ddl"
 
@@ -48,29 +49,35 @@ class SnapshotDatabase(SQLiteDatabase):
         super().__init__(db_location, DDL_LOCATION, rebuild)
         self._lock = Lock()
 
-    def insert_snapshot(self, snapshot: SnapshotData, as_of: datetime, sbom: dict[str, Any]) -> None:
+    def insert_snapshot(self,
+                        snapshot_id: str,
+                        is_baseline: bool,
+                        base_commit: TargetCommit,
+                        sbom: dict[str, Any]) -> None:
         """
         Insert a repo snapshot
 
-        :param snapshot: Repo snapshot details
-        :param as_of: Timestamp of the observed date
-        :param sbom: SBOM json
+        :param snapshot_id: ID of snapshot
+        :param is_baseline: Is this a baseline snapshot
+        :param base_commit: Base / Target commit for this snapshot
+        :param sbom: SBOM content
         """
         with self._lock:
             # insert commit
             self.insert(Table.COMMITS, {
-                'sha': snapshot.commit_sha,
-                'committed_at': snapshot.commit_ts.isoformat()
+                'sha': base_commit.sha,
+                'tag': base_commit.tag,
+                'committed_at': base_commit.commit.committed_at.isoformat()
             }, or_ignore=True)
             # insert snapshot
             self.insert(Table.SNAPSHOTS, {
-                'id': snapshot.id,
-                'commit_sha': snapshot.commit_sha,
-                'is_baseline': snapshot.is_baseline,
+                'id': snapshot_id,
+                'commit_sha': base_commit.sha,
+                'is_baseline': is_baseline,
                 'sbom_zlib': _dict_to_compressed_bytes(sbom)
             })
         # log repo state
-        self.log_repo_state(snapshot.id, as_of)
+        self.log_repo_state(snapshot_id, base_commit.as_of)
 
     def log_repo_state(self, snapshot_id: str, as_of: datetime) -> None:
         """

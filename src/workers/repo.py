@@ -28,7 +28,7 @@ from loggy import Timer
 
 from anchore.syft import Syft, SyftScanFailure
 from common.exec_cmd import exec_cmd
-from common.models import NpmPackage, NpmDependency, SnapshotData, SbomData, TIME_FMT, Commit
+from common.models import NpmPackage, NpmDependency, SbomData, TIME_FMT, Commit
 from db.snapshot_database import SnapshotDatabase
 from repo.repository import Repository, TargetCommit
 
@@ -272,9 +272,8 @@ class RepoWorker:
         # send to grype to scan
         self._grype_queue.put(SbomData(sbom_id, Path(f.name)))
         # save the snapshot
-        snapshot = SnapshotData(snapshot_id, is_baseline, target_commit.short, target_commit.as_of, sbom_id)
-        log_params['snapshot_id'] = snapshot.id
-        self._db.insert_snapshot(snapshot, target_commit.as_of, sbom_data)
+        log_params['snapshot_id'] = snapshot_id
+        self._db.insert_snapshot(snapshot_id, is_baseline, target_commit, sbom_data)
         loggy.info(f"Added new {'baseline' if is_baseline else 'projected'} snapshot", **log_params)
         try:
             # attempt save the packages / dependency in the db

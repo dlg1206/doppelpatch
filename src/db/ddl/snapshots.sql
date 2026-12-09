@@ -3,6 +3,7 @@ PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS commits
 (
     sha          TEXT PRIMARY KEY,
+    tag          TEXT,
     committed_at TEXT NOT NULL -- ISO 8601 UTC
 ) STRICT;
 
