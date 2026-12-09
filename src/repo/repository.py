@@ -9,6 +9,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from queue import Queue
+from re import Pattern
 from subprocess import CalledProcessError, DEVNULL
 from tempfile import TemporaryDirectory
 from typing import Any, Iterator
@@ -22,7 +23,7 @@ from common.models import Commit, TIME_FMT
 class TargetCommit:
     """Target commit to process"""
     commit: Commit
-    as_of: datetime | None = None
+    as_of: datetime = None
 
 
 class Repository:
@@ -176,6 +177,63 @@ class Repository:
 
         # list of commits to process
         loggy.info(f"Found {commits.qsize()} commits to process")
+        return commits
+
+    def partition_by_tag(self,
+                         tag_regex: Pattern | None,
+                         start: datetime | None,
+                         end: datetime | None) -> Queue[TargetCommit]:
+        """
+        Create a list of commits to process by tag / release
+
+        :param tag_regex: Optional tag regex to match againsts
+        :param start: Optional date to get tags before, inclusive
+        :param end: Optional date to get tags after, inclusive
+        :return: List of valid tag commits ordered from oldest to newest to process
+        :raises ValueError: If start or end do not have time zones
+        :raises RuntimeError: If could not fetch tags
+        """
+        if (start and start.tzinfo is None) or (end and end.tzinfo is None):
+            raise ValueError("start and end must be timezone-aware")
+
+        # %(*...) fields peel annotated tags to the commit; they're empty for lightweight tags
+        fmt = "%(refname:short)\t%(objectname)\t%(*objectname)\t%(committerdate:unix)\t%(*committerdate:unix)"
+        out = self._exec(["git", "for-each-ref", "refs/tags", f"--format={fmt}"], quiet=False)
+        if not out:
+            raise RuntimeError("Failed to get tags")
+
+        commits: Queue[TargetCommit] = Queue()
+        seen_sha: set[str] = set()
+        for line in out.splitlines():
+            name, obj, peeled_obj, ts, peeled_ts = line.split("\t")
+            sha = peeled_obj or obj
+
+            # reject if not match tag regex, if using
+            if tag_regex and not tag_regex.search(name):
+                loggy.debug_warn("Dropping tag", tag=name, reason="Fails regex")
+                continue
+
+            # several tags can point at one commit
+            if sha in seen_sha:
+                loggy.warn("Tag points at an already processed commit, skipping", ref=name, commit=sha[:7])
+                continue
+            seen_sha.add(sha)
+
+            # for annotated tags, the peeled value is the commit's date; otherwise the ref is the commit
+            commit_ts = int(peeled_ts or ts)
+            dt = datetime.fromtimestamp(commit_ts, tz=timezone.utc)
+            # reject if outside timeframe, if using
+            if start and dt < start:
+                loggy.debug_warn("Dropping tag", tag=name, reason="Before start date")
+                continue
+            if end and dt > end:
+                loggy.debug_warn("Dropping tag", tag=name, reason="After end date")
+                continue
+            # valid
+            loggy.debug_info("Add new tag", tag=name)
+            # since targeting a release, as_of == commit ts
+            commits.put(TargetCommit(Commit(sha, dt, tag=name), dt))
+
         return commits
 
 
