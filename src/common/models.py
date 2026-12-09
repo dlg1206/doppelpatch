@@ -63,15 +63,6 @@ class NpmDependency:
 #
 # DB items
 #
-@dataclass(frozen=True)
-class SnapshotData:
-    """Snapshot"""
-    id: str
-    is_baseline: bool
-    commit_sha: str
-    commit_ts: datetime
-    sbom_id: str
-
 
 @dataclass(frozen=True)
 class SbomData:
