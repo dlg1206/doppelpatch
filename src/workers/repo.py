@@ -190,6 +190,7 @@ class RepoWorker:
                  branch: str,
                  cwd: str | TemporaryDirectory,
                  grype_queue: Queue[SbomData | None],
+                 skip_projected: bool = False,
                  use_legacy: bool = False,
                  generate_lock_file: bool = False):
         """
@@ -201,6 +202,7 @@ class RepoWorker:
         :param branch: Branch of the repo to get commits from
         :param cwd: Current working directory
         :param grype_queue: Queue to process with grype
+        :param skip_projected: Skip generating the projected release (Default: False)
         :param use_legacy: Use the `--legacy-peer-deps` flag (Default: False)
         :param generate_lock_file: Use `npm install` to generate a lockfile if one does not exist (Default: False)
         """
@@ -208,13 +210,16 @@ class RepoWorker:
         self._syft = syft
         self._db = database
         self._cwd = cwd if isinstance(cwd, str) else cwd.name
-        self._branch = branch
+        self._skip_projected = skip_projected
         self._use_legacy = use_legacy
         self._generate_lock_file = generate_lock_file
 
         # sha:snapshot id
         self._baseline_sha_cache: dict[str, str] = dict()
         self._baseline_lock = Lock()
+
+        if self._skip_projected:
+            loggy.warn("Skipping projected releases")
 
         if self._use_legacy:
             loggy.warn("Using --legacy-peer-deps: peer dependencies are not installed or validated")
@@ -334,10 +339,11 @@ class RepoWorker:
             self._db.log_repo_state(cached_snapshot_id, target_commit.as_of)
 
         # projected: same commit, deps updated as of the timestamp
-        try:
-            self._snapshot(wt, target_commit, False, log_params)
-        except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
-            loggy.error("Failed to create projected snapshot, skipping", error=e, stderr=str(e), **log_params)
+        if not self._skip_projected:
+            try:
+                self._snapshot(wt, target_commit, False, log_params)
+            except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
+                loggy.error("Failed to create projected snapshot, skipping", error=e, stderr=str(e), **log_params)
 
         loggy.info(f"Processed commit in {timer.format_time()}s", **log_params)
 
@@ -347,10 +353,11 @@ class RepoWorker:
 
         :param target_commits: Queue of commits to process and snapshot
         """
-        loggy.info(f"Processing {len(target_commits)} using {MAX_THREADS} threads")
+        loggy.info(f"Processing {len(target_commits)} commits using {MAX_THREADS} threads")
         with ExitStack() as stack:
             # create working trees for threads
             try:
+                loggy.debug_info(f"Creating {MAX_THREADS} working trees")
                 wt_dir = stack.enter_context(TemporaryDirectory(prefix="dp-working-trees"))
                 trees = [
                     stack.enter_context(_WorkTree(i, Path(self._cwd), Path(wt_dir)))
