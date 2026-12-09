@@ -7,7 +7,6 @@ Description: Clone a repo and partition tree into commits to be processed
 """
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
-from queue import Queue
 from re import Pattern
 from subprocess import CalledProcessError
 from tempfile import TemporaryDirectory
@@ -24,6 +23,27 @@ class TargetCommit:
     """Target commit to process"""
     commit: Commit
     as_of: datetime
+
+    @property
+    def sha(self) -> str:
+        """
+        :return: Commit sha
+        """
+        return self.commit.sha
+
+    @property
+    def tag(self) -> str | None:
+        """
+        :return: Commit trag
+        """
+        return self.commit.tag
+
+    @property
+    def short(self) -> str:
+        """
+        :return: Shorten 7 char commit sha
+        """
+        return self.commit.short
 
 
 class Repository:
@@ -43,13 +63,6 @@ class Repository:
         self._cwd = cwd if isinstance(cwd, str) else cwd.name
         self._branch = branch
 
-        # check for git
-        try:
-            git_version = exec_cmd(['git', '-v'], quiet=False)
-            loggy.debug_info(f"Using {git_version}")
-        except CalledProcessError as e:
-            raise EnvironmentError("git is not installed") from e
-
         # clone and setup repository
         try:
             exec_cmd([
@@ -59,8 +72,6 @@ class Repository:
                 '--single-branch', '--branch', self._branch,  # only follow target / release branch
                 repo_url, self._cwd,
             ])
-            exec_cmd(['git', 'sparse-checkout', 'set', '--no-cone', '/package.json', '/package-lock.json'],
-                     cwd=self._cwd)
         except CalledProcessError as e:
             raise RuntimeError(f"Failed to checkout repo: {repo_url}") from e
 
@@ -85,7 +96,7 @@ class Repository:
     def partition_by_interval(self,
                               interval: int,
                               start: datetime | None = None,
-                              end: datetime | None = None) -> Queue[TargetCommit]:
+                              end: datetime | None = None) -> list[TargetCommit]:
         """
         Create a list of commits to process by interval
 
@@ -112,7 +123,7 @@ class Repository:
                    end_exclusive=end_ts.strftime(TIME_FMT),
                    interval_days=interval, snapshots=len(as_of_times))
 
-        commits: Queue[TargetCommit] = Queue()
+        commits: list[TargetCommit] = []
         seen_commits: dict[str, Commit] = {}
         for as_of in as_of_times:
             # get sha
@@ -131,7 +142,7 @@ class Repository:
                 commit = seen_commits[sha]
                 loggy.warn("No new commits since last interval", as_of=as_of.strftime(TIME_FMT),
                            latest_commit=commit.short)
-                commits.put(TargetCommit(seen_commits[sha], as_of))
+                commits.append(TargetCommit(seen_commits[sha], as_of))
                 continue
 
             # else create commit
@@ -139,23 +150,23 @@ class Repository:
             if not ts:
                 raise RuntimeError(f"Failed to get commit timestamp of {sha}")
             seen_commits[sha] = Commit(sha, datetime.fromtimestamp(int(ts), tz=timezone.utc))  # tag as seen
-            commits.put(TargetCommit(seen_commits[sha], as_of))
+            commits.append(TargetCommit(seen_commits[sha], as_of))
 
         # list of commits to process
-        loggy.info(f"Found {commits.qsize()} commits to process")
+        loggy.info(f"Found {len(commits)} commits to process")
         return commits
 
     def partition_by_tag(self,
                          tag_regex: Pattern | None,
                          start: datetime | None,
-                         end: datetime | None) -> Queue[TargetCommit]:
+                         end: datetime | None) -> list[TargetCommit]:
         """
         Create a list of commits to process by tag / release
 
         :param tag_regex: Optional tag regex to match againsts
         :param start: Optional date to get tags before, inclusive
         :param end: Optional date to get tags after, inclusive
-        :return: List of valid tag commits ordered from oldest to newest to process
+        :return: List of valid tag commits
         :raises ValueError: If start or end do not have time zones
         :raises RuntimeError: If could not fetch tags
         """
@@ -168,10 +179,11 @@ class Repository:
         if not out:
             raise RuntimeError("Failed to get tags")
 
-        commits: Queue[TargetCommit] = Queue()
+        commits: list[TargetCommit] = []
         seen_sha: set[str] = set()
         for line in out.splitlines():
-            name, obj, peeled_obj, ts, peeled_ts = line.split("\t")
+            # exec_cmd strips output, which can eat the trailing empty field of the last (lightweight) tag line
+            name, obj, peeled_obj, ts, peeled_ts = (line.split("\t") + [""] * 5)[:5]
             sha = peeled_obj or obj
 
             # reject if not match tag regex, if using
@@ -198,8 +210,10 @@ class Repository:
             # valid
             loggy.debug_info("Add new tag", tag=name)
             # since targeting a release, as_of == commit ts
-            commits.put(TargetCommit(Commit(sha, dt, tag=name), dt))
+            commits.append(TargetCommit(Commit(sha, dt, tag=name), dt))
 
+        # list of commits to process
+        loggy.info(f"Found {len(commits)} commits to process")
         return commits
 
 

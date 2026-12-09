@@ -7,8 +7,8 @@ Description: Interface to NVD to fetch CVE details
 import os
 import random
 import time
-from asyncio import Queue
 from datetime import datetime, timedelta, timezone
+from queue import Queue
 from typing import Any
 
 import loggy

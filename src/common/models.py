@@ -16,7 +16,7 @@ TIME_FMT = "%Y-%m-%d %H:%M:%S"
 class Commit:
     """repo commit"""
     sha: str
-    ts: datetime
+    committed_at: datetime
     tag: str | None = None
 
     @property
