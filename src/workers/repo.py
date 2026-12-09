@@ -28,7 +28,7 @@ from loggy import Timer
 
 from anchore.syft import Syft, SyftScanFailure
 from common.exec_cmd import exec_cmd
-from common.models import NpmPackage, NpmDependency, SnapshotData, SbomData, TIME_FMT, Commit
+from common.models import NpmPackage, NpmDependency, SbomData, TIME_FMT, Commit
 from db.snapshot_database import SnapshotDatabase
 from repo.repository import Repository, TargetCommit
 
@@ -190,6 +190,7 @@ class RepoWorker:
                  branch: str,
                  cwd: str | TemporaryDirectory,
                  grype_queue: Queue[SbomData | None],
+                 skip_projected: bool = False,
                  use_legacy: bool = False,
                  generate_lock_file: bool = False):
         """
@@ -201,6 +202,7 @@ class RepoWorker:
         :param branch: Branch of the repo to get commits from
         :param cwd: Current working directory
         :param grype_queue: Queue to process with grype
+        :param skip_projected: Skip generating the projected release (Default: False)
         :param use_legacy: Use the `--legacy-peer-deps` flag (Default: False)
         :param generate_lock_file: Use `npm install` to generate a lockfile if one does not exist (Default: False)
         """
@@ -208,13 +210,16 @@ class RepoWorker:
         self._syft = syft
         self._db = database
         self._cwd = cwd if isinstance(cwd, str) else cwd.name
-        self._branch = branch
+        self._skip_projected = skip_projected
         self._use_legacy = use_legacy
         self._generate_lock_file = generate_lock_file
 
         # sha:snapshot id
         self._baseline_sha_cache: dict[str, str] = dict()
         self._baseline_lock = Lock()
+
+        if self._skip_projected:
+            loggy.warn("Skipping projected releases")
 
         if self._use_legacy:
             loggy.warn("Using --legacy-peer-deps: peer dependencies are not installed or validated")
@@ -243,24 +248,23 @@ class RepoWorker:
     def _snapshot(self,
                   wt: _WorkTree,
                   target_commit: TargetCommit,
-                  is_baseline: bool,
-                  log_params: dict[str, Any]) -> str:
+                  baseline_snapshot_id: str | None = None,
+                  **log_params) -> str:
         """
         Create and save a new snapshot
 
         :param wt: Current working tree to use
         :param target_commit: Target commit to snapshot
-        :param is_baseline: If is baseline snapshot - create snapshot of commit verbatim
+        :param baseline_snapshot_id: Optional baseline id if this is a projected snapshot (Default: None)
         :param log_params: Additional logging params
         :return: Snapshot id
         :raises NpmUpdateError: If failed to update the lock file
         :raises SyftScanFailure: If syft fails to scan
         :raises TimeoutExpired: If the syft scan exceeds max timeout
         """
-        log_params = dict(log_params)
-        loggy.info(f"Creating new {'baseline' if is_baseline else 'projected'} snapshot", **log_params)
+        loggy.info(f"Creating new {'projected' if baseline_snapshot_id else 'baseline'} snapshot", **log_params)
         # don't update the baseline
-        if not is_baseline:
+        if not baseline_snapshot_id:
             wt.npm_install(self._use_legacy, as_of=target_commit.as_of)
         # init ids
         sbom_id = _create_short_id()
@@ -272,18 +276,17 @@ class RepoWorker:
         # send to grype to scan
         self._grype_queue.put(SbomData(sbom_id, Path(f.name)))
         # save the snapshot
-        snapshot = SnapshotData(snapshot_id, is_baseline, target_commit.short, target_commit.as_of, sbom_id)
-        log_params['snapshot_id'] = snapshot.id
-        self._db.insert_snapshot(snapshot, target_commit.as_of, sbom_data)
-        loggy.info(f"Added new {'baseline' if is_baseline else 'projected'} snapshot", **log_params)
+        log_params['snapshot_id'] = snapshot_id
+        self._db.insert_snapshot(snapshot_id, target_commit, sbom_data, baseline_snapshot_id)
+        loggy.info(f"Added new {'projected' if baseline_snapshot_id else 'baseline'} snapshot", **log_params)
         try:
             # attempt save the packages / dependency in the db
             for dep in _parse_dependency_tree(wt.npm_ls(self._use_legacy)):
                 self._db.insert_dependency(snapshot_id, dep)
-            loggy.info(f"Saved {'baseline' if is_baseline else 'projected'} snapshot dependencies", **log_params)
+            loggy.info(f"Saved {'projected' if baseline_snapshot_id else 'baseline'} snapshot dependencies", **log_params)
         except NpmDependencyTreeError:
             loggy.error(
-                f"Failed to generate the dependency tree for new {'baseline' if is_baseline else 'projected'} snapshot",
+                f"Failed to generate the dependency tree for new {'projected' if baseline_snapshot_id else 'baseline'} snapshot",
                 **log_params
             )
         # always return snapshot
@@ -319,26 +322,31 @@ class RepoWorker:
         loggy.info("Creating snapshots", **log_params)
 
         # baseline: the lock file as committed
+        baseline_snapshot_id: str | None = None
         cached_snapshot_id = None
         with self._baseline_lock:
             cached_snapshot_id = self._baseline_sha_cache.get(target_commit.sha)
         if cached_snapshot_id is None:
             try:
-                snapshot_id = self._snapshot(wt, target_commit, True, log_params)
+                baseline_snapshot_id = self._snapshot(wt, target_commit, **log_params)
                 with self._baseline_lock:
-                    self._baseline_sha_cache[target_commit.sha] = snapshot_id
+                    self._baseline_sha_cache[target_commit.sha] = baseline_snapshot_id
             except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
                 loggy.error("Failed to create baseline snapshot, skipping", error=e, stderr=str(e), **log_params)
         else:
             loggy.warn("No changes since last baseline, using cached snapshot",
                        **log_params, snapshot_id=cached_snapshot_id)
-            self._db.log_repo_state(cached_snapshot_id, target_commit.as_of)
+            self._db.log_repo_state(target_commit.as_of, cached_snapshot_id)
+            baseline_snapshot_id = cached_snapshot_id
 
         # projected: same commit, deps updated as of the timestamp
-        try:
-            self._snapshot(wt, target_commit, False, log_params)
-        except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
-            loggy.error("Failed to create projected snapshot, skipping", error=e, stderr=str(e), **log_params)
+        if baseline_snapshot_id is None:
+            loggy.error("No baseline snapshot, skipping projected snapshot", **log_params)
+        elif not self._skip_projected:
+            try:
+                self._snapshot(wt, target_commit, baseline_snapshot_id, **log_params)
+            except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
+                loggy.error("Failed to create projected snapshot, skipping", error=e, stderr=str(e), **log_params)
 
         loggy.info(f"Processed commit in {timer.format_time()}s", **log_params)
 
@@ -348,10 +356,11 @@ class RepoWorker:
 
         :param target_commits: Queue of commits to process and snapshot
         """
-        loggy.info(f"Processing {len(target_commits)} using {MAX_THREADS} threads")
+        loggy.info(f"Processing {len(target_commits)} commits using {MAX_THREADS} threads")
         with ExitStack() as stack:
             # create working trees for threads
             try:
+                loggy.debug_info(f"Creating {MAX_THREADS} working trees")
                 wt_dir = stack.enter_context(TemporaryDirectory(prefix="dp-working-trees"))
                 trees = [
                     stack.enter_context(_WorkTree(i, Path(self._cwd), Path(wt_dir)))

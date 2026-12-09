@@ -15,7 +15,8 @@ from typing import Any
 from pydb.common.base_table import BaseTable
 from pydb.sqlite import SQLiteDatabase
 
-from common.models import SnapshotData, NpmDependency, NpmPackage
+from common.models import NpmDependency, NpmPackage
+from repo.repository import TargetCommit
 
 DDL_LOCATION = f"{Path(__file__).resolve().parent}/ddl"
 
@@ -48,42 +49,57 @@ class SnapshotDatabase(SQLiteDatabase):
         super().__init__(db_location, DDL_LOCATION, rebuild)
         self._lock = Lock()
 
-    def insert_snapshot(self, snapshot: SnapshotData, as_of: datetime, sbom: dict[str, Any]) -> None:
+    def insert_snapshot(self,
+                        snapshot_id: str,
+                        base_commit: TargetCommit,
+                        sbom: dict[str, Any],
+                        baseline_snapshot_id: str | None = None) -> None:
         """
         Insert a repo snapshot
 
-        :param snapshot: Repo snapshot details
-        :param as_of: Timestamp of the observed date
-        :param sbom: SBOM json
+        :param snapshot_id: ID of snapshot
+        :param base_commit: Base / Target commit for this snapshot
+        :param sbom: SBOM content
+        :param baseline_snapshot_id: Optional baseline id if this is a projected snapshot (Default: None)
         """
         with self._lock:
             # insert commit
             self.insert(Table.COMMITS, {
-                'sha': snapshot.commit_sha,
-                'committed_at': snapshot.commit_ts.isoformat()
+                'sha': base_commit.sha,
+                'tag': base_commit.tag,
+                'committed_at': base_commit.commit.committed_at.isoformat()
             }, or_ignore=True)
             # insert snapshot
             self.insert(Table.SNAPSHOTS, {
-                'id': snapshot.id,
-                'commit_sha': snapshot.commit_sha,
-                'is_baseline': snapshot.is_baseline,
+                'id': snapshot_id,
+                'commit_sha': base_commit.sha,
+                'is_baseline': False if baseline_snapshot_id else True,
                 'sbom_zlib': _dict_to_compressed_bytes(sbom)
             })
         # log repo state
-        self.log_repo_state(snapshot.id, as_of)
+        if baseline_snapshot_id:
+            self.log_repo_state(base_commit.as_of, baseline_snapshot_id, snapshot_id)
+        else:
+            self.log_repo_state(base_commit.as_of, snapshot_id)
 
-    def log_repo_state(self, snapshot_id: str, as_of: datetime) -> None:
+    def log_repo_state(self,
+                       as_of: datetime,
+                       baseline_snapshot_id: str,
+                       projected_snapshot_id: str | None = None) -> None:
         """
         Log the state of the repo
 
-        :param snapshot_id: ID of latest snapshot
         :param as_of: Timestamp of the observed date
+        :param baseline_snapshot_id: ID of the baseline
+        :param projected_snapshot_id: ID of the projected
         """
         with self._lock:
-            self.insert(Table.REPO_STATES, {
-                'interval_at': as_of.isoformat(),
-                'latest_snapshot_id': snapshot_id,
-            })
+            state = {'as_of': as_of.isoformat(), 'baseline_snapshot_id': baseline_snapshot_id}
+            if projected_snapshot_id is None:
+                # never overwrite an existing projection with NULL
+                self.insert(Table.REPO_STATES, state, or_ignore=True)
+            else:
+                self.upsert(Table.REPO_STATES, state, {'projected_snapshot_id': projected_snapshot_id})
 
     def insert_dependency(self, snapshot_id: str, dependency: NpmDependency) -> None:
         """

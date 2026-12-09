@@ -48,6 +48,7 @@ def _execute(ss_db_path: str,
              branch: str,
              start: datetime | None,
              end: datetime | None,
+             skip_projected: bool,
              use_legacy: bool,
              install: bool,
              interval: int,
@@ -60,6 +61,7 @@ def _execute(ss_db_path: str,
     :param branch: Branch of the repo to get commits from
     :param start: Optional start date of commits to fetch, inclusive
     :param end: Optional end date of commits to fetch, inclusive
+    :param skip_projected: Skip generating the projected release
     :param use_legacy: Use the `--legacy-peer-deps` flag
     :param install: Use `npm install` to generate a lockfile if one does not exist
     :param interval: Intervals in days to take snapshots
@@ -73,7 +75,7 @@ def _execute(ss_db_path: str,
     # create workers
     db = SnapshotDatabase(ss_db_path)
     with TemporaryDirectory() as tmp:
-        repo_worker = RepoWorker(Syft(), db, repo_url, branch, tmp, grype_queue, use_legacy, install)
+        repo_worker = RepoWorker(Syft(), db, repo_url, branch, tmp, grype_queue, skip_projected, use_legacy, install)
         grype_worker = GrypeWorker(Grype(), grype_queue, nvd_queue)
         nvd_worker = NvdWorker(db, nvd_queue)
         # start the workers
@@ -142,6 +144,9 @@ def main() -> None:
                         type=str,
                         help="Path to SQLite database to store results in",
                         required=True)
+    parser.add_argument("--skip-projected",
+                        action='store_true',
+                        help="Skip generating the projected releases")
     parser.add_argument("--legacy",
                         action='store_true',
                         help="Use the --legacy-peer-deps flag for npm operations")
@@ -185,8 +190,12 @@ def main() -> None:
     if start and end and start > end:
         parser.error("start date must not be after end date")
 
-    _execute(args.snapshot_database, args.repo_url, args.branch, start, end, args.legacy, args.install,
-             interval=args.interval or DEFAULT_INTERVAL, tag_regex=args.releases)
+    _execute(args.snapshot_database,
+             args.repo_url, args.branch,
+             start, end,
+             args.skip_projected, args.legacy, args.install,
+             interval=args.interval or DEFAULT_INTERVAL, tag_regex=args.releases
+             )
 
 
 if __name__ == "__main__":
