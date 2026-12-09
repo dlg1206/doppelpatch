@@ -15,7 +15,7 @@ from typing import Any
 from pydb.common.base_table import BaseTable
 from pydb.sqlite import SQLiteDatabase
 
-from workers.models import SnapshotData, Dependency, NpmPackage
+from common.models import SnapshotData, NpmDependency, NpmPackage
 
 DDL_LOCATION = f"{Path(__file__).resolve().parent}/ddl"
 
@@ -48,12 +48,12 @@ class SnapshotDatabase(SQLiteDatabase):
         super().__init__(db_location, DDL_LOCATION, rebuild)
         self._lock = Lock()
 
-    def insert_snapshot(self, ts: datetime, snapshot: SnapshotData, sbom: dict[str, Any]) -> None:
+    def insert_snapshot(self, snapshot: SnapshotData, as_of: datetime, sbom: dict[str, Any]) -> None:
         """
         Insert a repo snapshot
 
-        :param ts: Timestamp of the repo
         :param snapshot: Repo snapshot details
+        :param as_of: Timestamp of the observed date
         :param sbom: SBOM json
         """
         with self._lock:
@@ -70,22 +70,22 @@ class SnapshotDatabase(SQLiteDatabase):
                 'sbom_zlib': _dict_to_compressed_bytes(sbom)
             })
         # log repo state
-        self.log_repo_state(ts, snapshot.id)
+        self.log_repo_state(snapshot.id, as_of)
 
-    def log_repo_state(self, ts: datetime, snapshot_id: str) -> None:
+    def log_repo_state(self, snapshot_id: str, as_of: datetime) -> None:
         """
         Log the state of the repo
 
-        :param ts: Timestamp of the repo
         :param snapshot_id: ID of latest snapshot
+        :param as_of: Timestamp of the observed date
         """
         with self._lock:
             self.insert(Table.REPO_STATES, {
-                'interval_at': ts.isoformat(),
+                'interval_at': as_of.isoformat(),
                 'latest_snapshot_id': snapshot_id,
             })
 
-    def insert_dependency(self, snapshot_id: str, dependency: Dependency) -> None:
+    def insert_dependency(self, snapshot_id: str, dependency: NpmDependency) -> None:
         """
         Insert a dependency
 

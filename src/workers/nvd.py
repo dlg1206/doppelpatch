@@ -7,8 +7,8 @@ Description: Interface to NVD to fetch CVE details
 import os
 import random
 import time
-from asyncio import Queue
 from datetime import datetime, timedelta, timezone
+from queue import Queue
 from typing import Any
 
 import loggy
@@ -16,8 +16,8 @@ import requests
 from requests import Response
 from requests.exceptions import ConnectionError, HTTPError, Timeout
 
+from common.models import GrypeData
 from db.snapshot_database import SnapshotDatabase
-from workers.models import GrypeData
 
 # https://nvd.nist.gov/developers/vulnerabilities
 _NVD_API_KEY_ENV = 'NVD_API_KEY'
