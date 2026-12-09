@@ -20,12 +20,14 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_commit_sha ON snapshots (commit_sha);
 -- one row per (interval, snapshot); duplicates of the same snapshot are allowed across intervals
 CREATE TABLE IF NOT EXISTS repo_states
 (
-    interval_at        TEXT NOT NULL, -- ISO 8601 UTC
-    latest_snapshot_id TEXT NOT NULL REFERENCES snapshots (id),
-    PRIMARY KEY (interval_at, latest_snapshot_id)
+    as_of                 TEXT NOT NULL, -- ISO 8601 UTC
+    baseline_snapshot_id  TEXT NOT NULL REFERENCES snapshots (id),
+    projected_snapshot_id TEXT REFERENCES snapshots (id), -- NULL if skipped or failed
+    PRIMARY KEY (as_of, baseline_snapshot_id)
 ) STRICT, WITHOUT ROWID;
 
-CREATE INDEX IF NOT EXISTS idx_repo_states_snapshot_id ON repo_states (latest_snapshot_id);
+CREATE INDEX IF NOT EXISTS idx_repo_states_baseline  ON repo_states (baseline_snapshot_id);
+CREATE INDEX IF NOT EXISTS idx_repo_states_projected ON repo_states (projected_snapshot_id);
 
 
 -- DEPENDENCIES
