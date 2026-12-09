@@ -380,7 +380,7 @@ class RepoWorker:
 
             try:
                 # queue jobs and wait for finish
-                with ThreadPoolExecutor(max_workers=MAX_THREADS) as pool:
+                with ThreadPoolExecutor(max_workers=MAX_THREADS, thread_name_prefix="repo") as pool:
                     futures = [pool.submit(_run_job, tc) for tc in target_commits]
                     # wait until all done
                     for f in futures:
