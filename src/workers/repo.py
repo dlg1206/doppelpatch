@@ -248,24 +248,23 @@ class RepoWorker:
     def _snapshot(self,
                   wt: _WorkTree,
                   target_commit: TargetCommit,
-                  is_baseline: bool,
-                  log_params: dict[str, Any]) -> str:
+                  baseline_snapshot_id: str | None = None,
+                  **log_params) -> str:
         """
         Create and save a new snapshot
 
         :param wt: Current working tree to use
         :param target_commit: Target commit to snapshot
-        :param is_baseline: If is baseline snapshot - create snapshot of commit verbatim
+        :param baseline_snapshot_id: Optional baseline id if this is a projected snapshot (Default: None)
         :param log_params: Additional logging params
         :return: Snapshot id
         :raises NpmUpdateError: If failed to update the lock file
         :raises SyftScanFailure: If syft fails to scan
         :raises TimeoutExpired: If the syft scan exceeds max timeout
         """
-        log_params = dict(log_params)
-        loggy.info(f"Creating new {'baseline' if is_baseline else 'projected'} snapshot", **log_params)
+        loggy.info(f"Creating new {'projected' if baseline_snapshot_id else 'baseline'} snapshot", **log_params)
         # don't update the baseline
-        if not is_baseline:
+        if not baseline_snapshot_id:
             wt.npm_install(self._use_legacy, as_of=target_commit.as_of)
         # init ids
         sbom_id = _create_short_id()
@@ -278,16 +277,16 @@ class RepoWorker:
         self._grype_queue.put(SbomData(sbom_id, Path(f.name)))
         # save the snapshot
         log_params['snapshot_id'] = snapshot_id
-        self._db.insert_snapshot(snapshot_id, is_baseline, target_commit, sbom_data)
-        loggy.info(f"Added new {'baseline' if is_baseline else 'projected'} snapshot", **log_params)
+        self._db.insert_snapshot(snapshot_id, target_commit, sbom_data, baseline_snapshot_id)
+        loggy.info(f"Added new {'projected' if baseline_snapshot_id else 'baseline'} snapshot", **log_params)
         try:
             # attempt save the packages / dependency in the db
             for dep in _parse_dependency_tree(wt.npm_ls(self._use_legacy)):
                 self._db.insert_dependency(snapshot_id, dep)
-            loggy.info(f"Saved {'baseline' if is_baseline else 'projected'} snapshot dependencies", **log_params)
+            loggy.info(f"Saved {'projected' if baseline_snapshot_id else 'baseline'} snapshot dependencies", **log_params)
         except NpmDependencyTreeError:
             loggy.error(
-                f"Failed to generate the dependency tree for new {'baseline' if is_baseline else 'projected'} snapshot",
+                f"Failed to generate the dependency tree for new {'projected' if baseline_snapshot_id else 'baseline'} snapshot",
                 **log_params
             )
         # always return snapshot
@@ -323,25 +322,29 @@ class RepoWorker:
         loggy.info("Creating snapshots", **log_params)
 
         # baseline: the lock file as committed
+        baseline_snapshot_id: str | None = None
         cached_snapshot_id = None
         with self._baseline_lock:
             cached_snapshot_id = self._baseline_sha_cache.get(target_commit.sha)
         if cached_snapshot_id is None:
             try:
-                snapshot_id = self._snapshot(wt, target_commit, True, log_params)
+                baseline_snapshot_id = self._snapshot(wt, target_commit, **log_params)
                 with self._baseline_lock:
-                    self._baseline_sha_cache[target_commit.sha] = snapshot_id
+                    self._baseline_sha_cache[target_commit.sha] = baseline_snapshot_id
             except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
                 loggy.error("Failed to create baseline snapshot, skipping", error=e, stderr=str(e), **log_params)
         else:
             loggy.warn("No changes since last baseline, using cached snapshot",
                        **log_params, snapshot_id=cached_snapshot_id)
-            self._db.log_repo_state(cached_snapshot_id, target_commit.as_of)
+            self._db.log_repo_state(target_commit.as_of, cached_snapshot_id)
+            baseline_snapshot_id = cached_snapshot_id
 
         # projected: same commit, deps updated as of the timestamp
-        if not self._skip_projected:
+        if baseline_snapshot_id is None:
+            loggy.error("No baseline snapshot, skipping projected snapshot", **log_params)
+        elif not self._skip_projected:
             try:
-                self._snapshot(wt, target_commit, False, log_params)
+                self._snapshot(wt, target_commit, baseline_snapshot_id, **log_params)
             except (NpmUpdateError, SyftScanFailure, TimeoutExpired, CalledProcessError) as e:
                 loggy.error("Failed to create projected snapshot, skipping", error=e, stderr=str(e), **log_params)
 
