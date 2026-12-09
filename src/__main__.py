@@ -19,9 +19,9 @@ from loggy import Timer, Level, DEFAULT_LOG_LEVEL
 
 from anchore.grype import Grype
 from anchore.syft import Syft
+from common.models import SbomData, GrypeData
 from db.snapshot_database import SnapshotDatabase
 from workers.grype import GrypeWorker
-from common.models import SbomData, GrypeData
 from workers.nvd import NvdWorker
 from workers.repo import RepoWorker, DEFAULT_INTERVAL
 

@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from queue import Queue
 from re import Pattern
-from subprocess import DEVNULL, CalledProcessError, TimeoutExpired
+from subprocess import CalledProcessError, TimeoutExpired
 from tempfile import TemporaryDirectory, NamedTemporaryFile
 from typing import Any, Iterator, Iterable
 
@@ -24,11 +24,9 @@ import loggy
 from loggy import Timer
 
 from anchore.syft import Syft, SyftScanFailure
+from common.exec_cmd import exec_cmd
+from common.models import NpmPackage, NpmDependency, SnapshotData, SbomData, TIME_FMT
 from db.snapshot_database import SnapshotDatabase
-from common.models import NpmPackage, NpmDependency, SnapshotData, SbomData
-
-_TIME_FMT = "%Y-%m-%d %H:%M:%S"
-DEFAULT_INTERVAL = 30
 
 
 @dataclass(frozen=True)
@@ -110,66 +108,31 @@ class RepoWorker:
 
         # check for git
         try:
-            git_version = self._exec(['git', '-v'], use_cwd=False, quiet=False)
+            git_version = exec_cmd(['git', '-v'], quiet=False)
             loggy.debug_info(f"Using {git_version}")
         except CalledProcessError as e:
             raise EnvironmentError("git is not installed") from e
 
         # check for npm
         try:
-            npm_version = self._exec(['npm', '-v'], use_cwd=False, quiet=False)
+            npm_version = exec_cmd(['npm', '-v'], quiet=False)
             loggy.debug_info(f"Using npm version {npm_version}")
         except CalledProcessError as e:
             raise EnvironmentError("npm is not installed") from e
 
         # clone and setup repository
         try:
-            self._exec([
+            exec_cmd([
                 'git', 'clone',
                 '--filter=blob:none',
                 '--no-checkout',  # skip checking out HEAD / latest commit - will almost immediately reset
                 '--single-branch', '--branch', self._branch,  # only follow target / release branch
                 repo_url, self._cwd,
             ])
-            self._exec(['git', 'sparse-checkout', 'set', '--no-cone', '/package.json', '/package-lock.json'],
-                       cwd=self._cwd)
+            exec_cmd(['git', 'sparse-checkout', 'set', '--no-cone', '/package.json', '/package-lock.json'],
+                     cwd=self._cwd)
         except CalledProcessError as e:
             raise RuntimeError(f"Failed to checkout repo: {repo_url}") from e
-
-    def _exec(self,
-              args: list[str],
-              check=True,
-              quiet: bool = True,
-              use_cwd: bool = True,
-              **kwargs) -> None | str:
-        """
-        Wrapper for shell commands with command params
-
-        :param args: Shell args
-        :param check: Raise CalledProcessError if non-zero exit
-        :param quiet: Suppress output (Default: True)
-        :param use_cwd: Run command in cwd (Default: True)
-        :param kwargs: Additional process args
-        :returns: None if quiet is false, stdout otherwise
-        :raises CalledProcessError: If shell command fails
-        """
-        params: dict[str, Any] = (
-            {'stdout': DEVNULL, 'stderr': subprocess.PIPE, 'text': True}
-            if quiet else
-            {'capture_output': True, 'text': True}
-        )
-        if use_cwd:
-            params['cwd'] = self._cwd
-
-        loggy.debug_info("Running shell command", cmd=f"{' '.join(args)}")
-        try:
-            out = subprocess.run(args, check=check, **{**params, **kwargs})
-            return None if out.stdout is None else out.stdout.strip()
-        except subprocess.CalledProcessError as e:
-            loggy.debug_error("Command failed",
-                              cmd=' '.join(args),
-                              stderr=(e.stderr or b'').decode() if isinstance(e.stderr, bytes) else e.stderr)
-            raise
 
     def _missing_manifests(self) -> list[str]:
         """
@@ -186,7 +149,7 @@ class RepoWorker:
         :return: Datetime of first and latest commit in UTC
         :raises RuntimeError: If fail to get the git log
         """
-        timestamps = self._exec(["git", "log", "--format=%cI"], quiet=False)
+        timestamps = exec_cmd(["git", "log", "--format=%cI"], quiet=False, cwd=self._cwd)
         # error if couldn't check out
         if not timestamps:
             raise RuntimeError("Failed to get the commit timestamps for the repository")
@@ -215,7 +178,7 @@ class RepoWorker:
 
         # %(*...) fields peel annotated tags to the commit; they're empty for lightweight tags
         fmt = "%(refname:short)\t%(objectname)\t%(*objectname)\t%(committerdate:unix)\t%(*committerdate:unix)"
-        out = self._exec(["git", "for-each-ref", "refs/tags", f"--format={fmt}"], quiet=False)
+        out = exec_cmd(["git", "for-each-ref", "refs/tags", f"--format={fmt}"], cwd=self._cwd, quiet=False)
         if not out:
             raise RuntimeError("Failed to get tags")
 
@@ -254,9 +217,10 @@ class RepoWorker:
         """
         # checkout if new commit
         loggy.info("Checking out commit", commit=sha[:7])
-        self._exec(["git", "checkout", "-f", '--detach', sha])  # detach tells git sha is always commit, never branch
-        self._exec(["git", "clean", "-fdx", "--", "package-lock.json"])  # remove any generated lock files
-        ts = self._exec(['git', 'show', '-s', '--format=%ct', 'HEAD'], quiet=False)
+        exec_cmd(["git", "checkout", "-f", '--detach', sha],
+                 cwd=self._cwd)  # detach tells git sha is always commit, never branch
+        exec_cmd(["git", "clean", "-fdx", "--", "package-lock.json"], cwd=self._cwd)  # remove any generated lock files
+        ts = exec_cmd(['git', 'show', '-s', '--format=%ct', 'HEAD'], quiet=False, cwd=self._cwd)
         if not ts:
             raise RuntimeError(f"Failed to get commit timestamp of {sha}")
         # return new commit
@@ -271,10 +235,10 @@ class RepoWorker:
         :raises RuntimeError: If cannot get the timestamp of the commit
         """
         # get sha
-        sha = self._exec(
+        sha = exec_cmd(
             # --first-parent ignores other branches
             ["git", "rev-list", "-n", "1", "--first-parent", f"--before={cutoff.timestamp()}", self._branch],
-            quiet=False
+            quiet=False, cwd=self._cwd
         )
         # error if couldn't check out
         if not sha:
@@ -322,7 +286,7 @@ class RepoWorker:
         # update
         try:
             timer = Timer()
-            self._exec(args, stdin=subprocess.DEVNULL, timeout=100)
+            exec_cmd(args, stdin=subprocess.DEVNULL, timeout=100, cwd=self._cwd)
             loggy.debug_info(f"Updated lockfile in {timer.format_time()}s")
         except (CalledProcessError, TimeoutExpired) as e:
             raise NpmUpdateError() from e
@@ -338,7 +302,7 @@ class RepoWorker:
         if self._use_legacy:
             args.append("--legacy-peer-deps")
         try:
-            output = self._exec(args, quiet=False)
+            output = exec_cmd(args, quiet=False, cwd=self._cwd)
             if output is None:
                 raise NpmDependencyTreeError()
             return json.loads(output)
@@ -360,7 +324,7 @@ class RepoWorker:
         :raises SyftScanFailure: If syft fails to scan
         :raises TimeoutExpired: If the syft scan exceeds max timeout
         """
-        log_params = {'cutoff': cutoff.strftime(_TIME_FMT), 'commit': commit.short}
+        log_params = {'cutoff': cutoff.strftime(TIME_FMT), 'commit': commit.short}
         if commit.tag:
             log_params['red'] = commit.tag
         loggy.info(f"Creating new {'baseline' if is_baseline else 'projected'} snapshot", **log_params)
@@ -475,18 +439,18 @@ class RepoWorker:
         # pre-compute cutoff dates
         first_dt, last_dt = self._get_first_and_lastest_commit_ts()
         if not start:
-            loggy.debug_warn("No before date provided, using first commit", after=first_dt.strftime(_TIME_FMT))
+            loggy.debug_warn("No before date provided, using first commit", after=first_dt.strftime(TIME_FMT))
         start_ts = _midnight_utc(start or first_dt)
         if not end:
-            loggy.debug_warn("No after date provided, using latest commit", before=last_dt.strftime(_TIME_FMT))
+            loggy.debug_warn("No after date provided, using latest commit", before=last_dt.strftime(TIME_FMT))
         # ensure EOD
         end_ts = (_midnight_utc(end or last_dt)
                   .replace(hour=23, minute=59, second=59, microsecond=999000, tzinfo=timezone.utc))
 
         cutoffs = list(_cutoffs(start_ts, end_ts, interval))
         loggy.info("Fetching commits",
-                   start_inclusive=start_ts.strftime(_TIME_FMT),
-                   end_exclusive=end_ts.strftime(_TIME_FMT),
+                   start_inclusive=start_ts.strftime(TIME_FMT),
+                   end_exclusive=end_ts.strftime(TIME_FMT),
                    interval_days=interval, snapshots=len(cutoffs))
 
         last_commit = None
@@ -494,12 +458,12 @@ class RepoWorker:
             try:
                 commit = self._checkout_at_date(cutoff, last_commit)
             except RuntimeError:
-                loggy.warn("No commit before cutoff, skipping", cutoff=cutoff.strftime(_TIME_FMT))
+                loggy.warn("No commit before cutoff, skipping", cutoff=cutoff.strftime(TIME_FMT))
                 continue
             last_commit = commit
             # the checkout is done before the yield, and the consumer finishes the
             # snapshot before the generator resumes, so the working tree is never stale
-            yield cutoff, commit, {"cutoff": cutoff.strftime(_TIME_FMT)}
+            yield cutoff, commit, {"cutoff": cutoff.strftime(TIME_FMT)}
 
     def _release_targets(self,
                          tag_regex: Pattern | None,
@@ -523,7 +487,7 @@ class RepoWorker:
                 continue
             seen.add(commit.sha)
             self._checkout_commit(commit.sha)
-            yield commit.ts, commit, {"timestamp": commit.ts.strftime(_TIME_FMT), "ref": commit.tag}
+            yield commit.ts, commit, {"timestamp": commit.ts.strftime(TIME_FMT), "ref": commit.tag}
 
     def start_intervals(self, interval: int, start: datetime | None = None, end: datetime | None = None) -> None:
         """

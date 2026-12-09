@@ -11,6 +11,7 @@ from pathlib import Path
 
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
+
 @dataclass(frozen=True)
 class Commit:
     """repo commit"""

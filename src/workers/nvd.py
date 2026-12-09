@@ -16,8 +16,8 @@ import requests
 from requests import Response
 from requests.exceptions import ConnectionError, HTTPError, Timeout
 
-from db.snapshot_database import SnapshotDatabase
 from common.models import GrypeData
+from db.snapshot_database import SnapshotDatabase
 
 # https://nvd.nist.gov/developers/vulnerabilities
 _NVD_API_KEY_ENV = 'NVD_API_KEY'
